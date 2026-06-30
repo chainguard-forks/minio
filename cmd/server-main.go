@@ -44,6 +44,7 @@ import (
 	"github.com/chainguard-forks/minio/internal/handlers"
 	"github.com/chainguard-forks/minio/internal/hash/sha256"
 	xhttp "github.com/chainguard-forks/minio/internal/http"
+	"github.com/chainguard-forks/minio/internal/internode"
 	xioutil "github.com/chainguard-forks/minio/internal/ioutil"
 	"github.com/chainguard-forks/minio/internal/logger"
 	"github.com/coreos/go-systemd/v22/daemon"
@@ -843,6 +844,25 @@ func serverMain(ctx *cli.Context) {
 		}
 		if !globalEndpoints.HTTPS() && globalIsTLS {
 			logger.Fatal(config.ErrCertsAndHTTPEndpoints(nil), "Unable to start the server")
+		}
+		// Fail fast if any internode peer that is not on this host would receive
+		// the cluster auth token over a plaintext (non-TLS) connection without
+		// an explicit opt-in. Otherwise every internode request to that peer
+		// would be refused at runtime (see internal/internode). Peers on this
+		// host and the MINIO_INTERNODE_ALLOW_PLAINTEXT opt-in are exempt.
+		for _, pool := range globalEndpoints {
+			for _, endpoint := range pool.Endpoints {
+				if endpoint.Type() != URLEndpointType {
+					continue
+				}
+				if internode.RefusePlaintextTokenURL(endpoint.String()) {
+					logger.Fatal(
+						fmt.Errorf("internode endpoint %q would transmit the cluster auth token over a plaintext (non-TLS) connection; use https:// endpoints, or set %s=on to allow plaintext internode on a trusted network",
+							endpoint.String(), internode.EnvInternodeAllowPlaintext),
+						"Unable to start the server",
+					)
+				}
+			}
 		}
 	}
 

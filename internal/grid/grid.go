@@ -31,6 +31,7 @@ import (
 	"time"
 
 	"github.com/chainguard-forks/minio/internal/bpool"
+	"github.com/chainguard-forks/minio/internal/internode"
 	"github.com/gobwas/ws"
 	"github.com/gobwas/ws/wsutil"
 )
@@ -205,6 +206,16 @@ type ConnDialer func(ctx context.Context, address string) (net.Conn, error)
 // ConnectWSWithRoutePath is like ConnectWS but with a custom grid route path.
 func ConnectWSWithRoutePath(dial ContextDialer, auth AuthFn, tls *tls.Config, routePath string) func(ctx context.Context, remote string) (net.Conn, error) {
 	return func(ctx context.Context, remote string) (net.Conn, error) {
+		// Refuse to transmit the internode bearer token over a plaintext
+		// (non-TLS) WebSocket connection to a routable peer. An http:// remote
+		// is downgraded to ws://, which would carry the "Authorization: Bearer
+		// <token>" header in cleartext where an on-path attacker on the
+		// internode network can capture and replay it against privileged
+		// cluster APIs. Reject up front, before the token is generated, so it
+		// never reaches the wire.
+		if internode.RefusePlaintextTokenURL(remote) {
+			return nil, internode.PlaintextRefusedError(remote)
+		}
 		toDial := strings.Replace(remote, "http://", "ws://", 1)
 		toDial = strings.Replace(toDial, "https://", "wss://", 1)
 		toDial += routePath

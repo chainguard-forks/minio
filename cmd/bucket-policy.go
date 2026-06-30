@@ -75,6 +75,31 @@ func getSTSConditionValues(r *http.Request, lc string, cred auth.Credentials) ma
 	return m
 }
 
+// reservedConditionKeys are policy condition keys derived from trusted
+// request context (TLS state, source IP, authenticated identity, auth type,
+// etc.). Attacker-controlled headers and query parameters must never be merged
+// into these keys: doing so would let a request spoof its own authorization
+// context (e.g. SourceIp, userid, authType) and bypass bucket/IAM/KMS policy
+// conditions. Keys are compared case-insensitively (lower-cased) so that
+// query/header casing variants cannot smuggle a collision through.
+var reservedConditionKeys = map[string]struct{}{
+	"currenttime":        {},
+	"epochtime":          {},
+	"securetransport":    {},
+	"sourceip":           {},
+	"useragent":          {},
+	"referer":            {},
+	"principaltype":      {},
+	"userid":             {},
+	"username":           {},
+	"versionid":          {},
+	"signatureversion":   {},
+	"authtype":           {},
+	"locationconstraint": {},
+	"signatureage":       {},
+	"groups":             {},
+}
+
 func getConditionValues(r *http.Request, lc string, cred auth.Credentials) map[string][]string {
 	currTime := UTCNow()
 
@@ -176,8 +201,62 @@ func getConditionValues(r *http.Request, lc string, cred auth.Credentials) map[s
 		cloneHeader.Del(objLock)
 	}
 
+	// JWT/STS/LDAP claim values and group memberships are derived from the
+	// authenticated identity, so they are populated before the request
+	// headers/query parameters are merged and must never be overridden by them.
+	// Record their lower-cased keys so the merge loops below skip any colliding
+	// request key. The collision is matched case-insensitively because policy
+	// condition lookup canonicalizes the key (a `jwt:email` condition resolves
+	// "email" via http.CanonicalHeaderKey to "Email"), so an attacker header or
+	// query parameter named "Email" would otherwise shadow the trusted claim
+	// value and spoof the identity.
+	claimKeys := make(map[string]struct{}, len(claims)+1)
+
+	// Add all string claims (trimming any LDAP-specific prefix).
+	for k, v := range claims {
+		if vStr, ok := v.(string); ok {
+			ck := strings.ToLower(strings.TrimPrefix(k, "ldap"))
+			args[ck] = []string{vStr}
+			claimKeys[ck] = struct{}{}
+		}
+	}
+
+	// Add groups claim which could be a list. This will ensure that the claim
+	// `jwt:groups` works.
+	if grpsVal, ok := claims["groups"]; ok {
+		if grpsIs, ok := grpsVal.([]any); ok {
+			grps := []string{}
+			for _, gI := range grpsIs {
+				if g, ok := gI.(string); ok {
+					grps = append(grps, g)
+				}
+			}
+			if len(grps) > 0 {
+				args["groups"] = grps
+			}
+		}
+	}
+
+	// if not claim groups are available use the one with auth.Credentials
+	if _, ok := args["groups"]; !ok {
+		if len(groups) > 0 {
+			args["groups"] = groups
+		}
+	}
+	claimKeys["groups"] = struct{}{}
+
 	for key, values := range cloneHeader {
 		if strings.EqualFold(key, xhttp.AmzObjectTagging) {
+			continue
+		}
+		// Never let attacker-controlled headers override trusted condition
+		// context: the reserved identity/request keys (SourceIp, userid,
+		// authType, ...) or any claim-derived key.
+		lk := strings.ToLower(key)
+		if _, reserved := reservedConditionKeys[lk]; reserved {
+			continue
+		}
+		if _, claim := claimKeys[lk]; claim {
 			continue
 		}
 		if existingValues, found := args[key]; found {
@@ -202,44 +281,20 @@ func getConditionValues(r *http.Request, lc string, cred auth.Credentials) map[s
 	}
 
 	for key, values := range cloneURLValues {
+		// Never let attacker-controlled query parameters override trusted
+		// condition context: the reserved identity/request keys (SourceIp,
+		// userid, authType, ...) or any claim-derived key.
+		lk := strings.ToLower(key)
+		if _, reserved := reservedConditionKeys[lk]; reserved {
+			continue
+		}
+		if _, claim := claimKeys[lk]; claim {
+			continue
+		}
 		if existingValues, found := args[key]; found {
 			args[key] = append(existingValues, values...)
 		} else {
 			args[key] = values
-		}
-	}
-
-	// JWT specific values
-	//
-	// Add all string claims
-	for k, v := range claims {
-		vStr, ok := v.(string)
-		if ok {
-			// Trim any LDAP specific prefix
-			args[strings.ToLower(strings.TrimPrefix(k, "ldap"))] = []string{vStr}
-		}
-	}
-
-	// Add groups claim which could be a list. This will ensure that the claim
-	// `jwt:groups` works.
-	if grpsVal, ok := claims["groups"]; ok {
-		if grpsIs, ok := grpsVal.([]any); ok {
-			grps := []string{}
-			for _, gI := range grpsIs {
-				if g, ok := gI.(string); ok {
-					grps = append(grps, g)
-				}
-			}
-			if len(grps) > 0 {
-				args["groups"] = grps
-			}
-		}
-	}
-
-	// if not claim groups are available use the one with auth.Credentials
-	if _, ok := args["groups"]; !ok {
-		if len(groups) > 0 {
-			args["groups"] = groups
 		}
 	}
 

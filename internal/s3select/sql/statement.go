@@ -20,6 +20,7 @@ package sql
 import (
 	"errors"
 	"fmt"
+	"iter"
 	"strings"
 
 	"github.com/chainguard-forks/minio/internal/s3select/jstream"
@@ -151,83 +152,119 @@ func parseLimit(v *LitValue) (int64, error) {
 	}
 }
 
-// EvalFrom evaluates the From clause on the input record. It only
-// applies to JSON input data format (currently).
-func (e *SelectStatement) EvalFrom(format string, input Record) ([]*Record, error) {
-	if !e.selectAST.From.HasKeypath() {
-		return []*Record{&input}, nil
-	}
-	_, rawVal := input.Raw()
-
-	if format != "json" {
-		return nil, errDataSource(errors.New("path not supported"))
-	}
-	switch rec := rawVal.(type) {
-	case jstream.KVS:
-		txedRec, _, err := jsonpathEval(e.selectAST.From.Table.PathExpr[1:], rec)
-		if err != nil {
-			return nil, err
+// EvalFrom evaluates the From clause on the input record, yielding the input
+// records it expands to one at a time. It only applies to JSON input data
+// format (currently).
+//
+// A From keypath that resolves to an array produces one record per element.
+// Yielding lazily (rather than returning a fully materialized slice) means an
+// attacker-chosen keypath resolving to a very large array cannot allocate every
+// record at once: the consumer processes each record and stops early once the
+// query's LIMIT is reached, so memory stays bounded regardless of whether the
+// query has a WHERE clause or an aggregation.
+func (e *SelectStatement) EvalFrom(format string, input Record) iter.Seq2[*Record, error] {
+	return func(yield func(*Record, error) bool) {
+		if !e.selectAST.From.HasKeypath() {
+			yield(&input, nil)
+			return
 		}
+		_, rawVal := input.Raw()
 
-		var kvs jstream.KVS
-		switch v := txedRec.(type) {
+		if format != "json" {
+			yield(nil, errDataSource(errors.New("path not supported")))
+			return
+		}
+		switch rec := rawVal.(type) {
 		case jstream.KVS:
-			kvs = v
-
-		case []any:
-			recs := make([]*Record, len(v))
-			for i, val := range v {
-				tmpRec := input.Clone(nil)
-				if err = tmpRec.Replace(val); err != nil {
-					return nil, err
-				}
-				recs[i] = &tmpRec
+			txedRec, _, err := jsonpathEval(e.selectAST.From.Table.PathExpr[1:], rec)
+			if err != nil {
+				yield(nil, err)
+				return
 			}
-			return recs, nil
 
-		default:
-			kvs = jstream.KVS{jstream.KV{Key: "_1", Value: v}}
-		}
+			switch v := txedRec.(type) {
+			case jstream.KVS:
+				if err = input.Replace(v); err != nil {
+					yield(nil, err)
+					return
+				}
+				yield(&input, nil)
 
-		if err = input.Replace(kvs); err != nil {
-			return nil, err
-		}
+			case []any:
+				yieldFromArray(input, v, yield)
 
-		return []*Record{&input}, nil
-	case simdjson.Object:
-		txedRec, _, err := jsonpathEval(e.selectAST.From.Table.PathExpr[1:], rec)
-		if err != nil {
-			return nil, err
-		}
-
-		switch v := txedRec.(type) {
+			default:
+				if err = input.Replace(jstream.KVS{jstream.KV{Key: "_1", Value: v}}); err != nil {
+					yield(nil, err)
+					return
+				}
+				yield(&input, nil)
+			}
 		case simdjson.Object:
-			err := input.Replace(v)
+			txedRec, _, err := jsonpathEval(e.selectAST.From.Table.PathExpr[1:], rec)
 			if err != nil {
-				return nil, err
+				yield(nil, err)
+				return
 			}
 
-		case []any:
-			recs := make([]*Record, len(v))
-			for i, val := range v {
-				tmpRec := input.Clone(nil)
-				if err = tmpRec.Replace(val); err != nil {
-					return nil, err
+			switch v := txedRec.(type) {
+			case simdjson.Object:
+				if err = input.Replace(v); err != nil {
+					yield(nil, err)
+					return
 				}
-				recs[i] = &tmpRec
-			}
-			return recs, nil
+				yield(&input, nil)
 
-		default:
-			input.Reset()
-			input, err = input.Set("_1", &Value{value: v})
-			if err != nil {
-				return nil, err
+			case []any:
+				yieldFromArray(input, v, yield)
+
+			default:
+				input.Reset()
+				if input, err = input.Set("_1", &Value{value: v}); err != nil {
+					yield(nil, err)
+					return
+				}
+				yield(&input, nil)
 			}
+		default:
+			yield(nil, errDataSource(errors.New("unexpected non JSON input")))
 		}
-		return []*Record{&input}, nil
 	}
-	return nil, errDataSource(errors.New("unexpected non JSON input"))
+}
+
+// yieldFromArray expands the array produced by a From keypath into one record
+// per element, yielding each in turn. Materializing a single record at a time
+// keeps memory bounded even for a very large array; the consumer stops the
+// iteration (yield returns false) once it has all the records it needs.
+//
+// The original implementation built the whole slice up front and returned
+// (nil, err) if any element could not be turned into a record, emitting no
+// records for the input row. That all-or-nothing behavior is preserved here by
+// validating every element against a single throwaway record (O(1) memory)
+// before yielding any: an element that cannot be replaced surfaces the error
+// with no records emitted, exactly as before, while a fully valid array streams
+// one record at a time.
+func yieldFromArray(input Record, v []any, yield func(*Record, error) bool) {
+	if len(v) == 0 {
+		return
+	}
+	probe := input.Clone(nil)
+	for _, val := range v {
+		if err := probe.Replace(val); err != nil {
+			yield(nil, err)
+			return
+		}
+	}
+	for _, val := range v {
+		tmpRec := input.Clone(nil)
+		if err := tmpRec.Replace(val); err != nil {
+			yield(nil, err)
+			return
+		}
+		if !yield(&tmpRec, nil) {
+			return
+		}
+	}
 }
 
 // IsAggregated returns if the statement involves SQL aggregation

@@ -76,6 +76,20 @@ minio server http://host{1...n}/export{1...m}
 > **NOTE:** In above example `n` and `m` represent positive integers, _do not copy paste and expect it work make the changes according to local deployment and setup_.
 > **NOTE:** `{1...n}` shown have 3 dots! Using only 2 dots `{1..n}` will be interpreted by your shell and won't be passed to MinIO server, affecting the erasure coding order, which would impact performance and high availability. **Always use ellipses syntax `{1...n}` (3 dots!) for optimal erasure-code distribution**
 
+### Securing internode communication
+
+Every internode (server-to-server) request carries a bearer token, derived from the shared root credentials, that authenticates privileged cluster APIs. Over a plaintext (`http://`) connection this token crosses the network in cleartext, where an on-path attacker on the internode network can capture and replay it. To prevent this, MinIO **refuses to send the internode token to an off-host peer over `http://`**: a distributed server started this way fails fast at boot rather than forming the cluster.
+
+- **Use `https://` endpoints** for distributed deployments so all internode traffic (the grid WebSocket and the storage/peer/lock REST channels) is encrypted. See [How to secure access to MinIO server with TLS](https://github.com/chainguard-forks/minio/blob/master/docs/tls/README.md).
+- **Peers on the same host** are exempt, since that traffic is routed locally and never leaves the machine. This covers loopback (`127.0.0.0/8`, `::1`, `localhost`) as well as any address bound to one of this host's own network interfaces, so single-host multi-process setups over `http://` continue to work — including when the peers are addressed by the host's own routable name.
+- If you must run distributed MinIO over plaintext `http://` on a **trusted, isolated network** (for example, TLS terminated at a load balancer), you can opt in explicitly:
+
+  ```sh
+  export MINIO_INTERNODE_ALLOW_PLAINTEXT=on   # also accepts: true / 1 / enabled
+  ```
+
+  This is a supported but **discouraged** configuration: the internode token is transmitted in cleartext, so only enable it where you fully control and trust the internode network. When unset (the default), plaintext internode to an off-host peer is refused.
+
 ### Expanding existing distributed setup
 
 MinIO supports expanding distributed erasure coded clusters by specifying new set of clusters on the command-line as shown below:

@@ -35,6 +35,7 @@ import (
 	"time"
 
 	xhttp "github.com/chainguard-forks/minio/internal/http"
+	"github.com/chainguard-forks/minio/internal/internode"
 	"github.com/chainguard-forks/minio/internal/logger"
 	"github.com/chainguard-forks/minio/internal/mcontext"
 	xnet "github.com/minio/pkg/v3/net"
@@ -99,6 +100,13 @@ type Client struct {
 	httpClient *http.Client
 	url        *url.URL
 	auth       func() string
+
+	// authTokenRefused is set at construction when this client would transmit
+	// the internode bearer token over a plaintext connection to a peer that is
+	// not on this host and the operator has not opted in. The scheme+host are
+	// fixed for the client's lifetime, so the decision (which may resolve the
+	// host) is made once here rather than on every request.
+	authTokenRefused error
 
 	sync.RWMutex // mutex for lastErr
 	lastErr      error
@@ -190,6 +198,13 @@ func (c *Client) newRequest(ctx context.Context, method string, u url.URL, body 
 	}
 
 	if c.auth != nil {
+		// Never transmit the internode bearer token over a plaintext connection
+		// to a peer that is not on this host: it authenticates privileged
+		// cluster APIs and would be captured/replayed by an on-path attacker.
+		// The decision is computed once at construction (authTokenRefused).
+		if c.authTokenRefused != nil {
+			return nil, c.authTokenRefused
+		}
 		req.Header.Set("Authorization", "Bearer "+c.auth())
 	}
 	req.Header.Set("X-Minio-Time", strconv.FormatInt(time.Now().UnixNano(), 10))
@@ -419,6 +434,11 @@ func NewClient(uu *url.URL, tr http.RoundTripper, auth func() string) *Client {
 	if err != nil {
 		clnt.lastErr = err
 		clnt.lastErrTime = time.Now()
+	}
+
+	// Decide once whether the internode auth token may cross this connection.
+	if auth != nil && internode.RefusePlaintextToken(u) {
+		clnt.authTokenRefused = internode.PlaintextRefusedError(u.String())
 	}
 
 	if clnt.HealthCheckFn != nil {
