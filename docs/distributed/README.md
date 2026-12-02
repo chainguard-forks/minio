@@ -78,17 +78,18 @@ minio server http://host{1...n}/export{1...m}
 
 ### Securing internode communication
 
-Every internode (server-to-server) request carries a bearer token, derived from the shared root credentials, that authenticates privileged cluster APIs. Over a plaintext (`http://`) connection this token crosses the network in cleartext, where an on-path attacker on the internode network can capture and replay it. To prevent this, MinIO **refuses to send the internode token to an off-host peer over `http://`**: a distributed server started this way fails fast at boot rather than forming the cluster.
+Every internode (server-to-server) request carries a bearer token, derived from the shared root credentials, that authenticates privileged cluster APIs. Over a plaintext (`http://`) connection this token crosses the network in cleartext, where an on-path attacker on the internode network can capture and replay it.
 
 - **Use `https://` endpoints** for distributed deployments so all internode traffic (the grid WebSocket and the storage/peer/lock REST channels) is encrypted. See [How to secure access to MinIO server with TLS](https://github.com/chainguard-forks/minio/blob/master/docs/tls/README.md).
-- **Peers on the same host** are exempt, since that traffic is routed locally and never leaves the machine. This covers loopback (`127.0.0.0/8`, `::1`, `localhost`) as well as any address bound to one of this host's own network interfaces, so single-host multi-process setups over `http://` continue to work — including when the peers are addressed by the host's own routable name.
-- If you must run distributed MinIO over plaintext `http://` on a **trusted, isolated network** (for example, TLS terminated at a load balancer), you can opt in explicitly:
+- By default, plaintext `http://` internode connections to peers on other hosts are still allowed, so existing clusters keep working after an upgrade, and the server logs a startup warning that names the setting below.
+- To refuse them, set:
 
   ```sh
-  export MINIO_INTERNODE_ALLOW_PLAINTEXT=on   # also accepts: true / 1 / enabled
+  export MINIO_INTERNODE_ALLOW_PLAINTEXT=off   # also accepts: false / 0 / disabled
   ```
 
-  This is a supported but **discouraged** configuration: the internode token is transmitted in cleartext, so only enable it where you fully control and trust the internode network. When unset (the default), plaintext internode to an off-host peer is refused.
+  With this set, MinIO never sends the internode token to a peer on another host over `http://`, and a distributed server configured that way fails at startup rather than forming the cluster. A value MinIO cannot parse has the same effect.
+- **Peers on the same host** are always allowed, since that traffic is routed locally and never leaves the machine. This covers loopback (`127.0.0.0/8`, `::1`, `localhost`) as well as any address bound to one of this host's own network interfaces.
 
 ### Expanding existing distributed setup
 

@@ -20,6 +20,7 @@ package internode
 import (
 	"fmt"
 	"net"
+	"os"
 	"testing"
 )
 
@@ -51,7 +52,7 @@ func setLocalHostStubs(t *testing.T) {
 var policyCases = []struct {
 	name    string
 	remote  string
-	refused bool // expected result when the opt-in is NOT set
+	refused bool // expected result under the strict policy (MINIO_INTERNODE_ALLOW_PLAINTEXT=off)
 }{
 	{name: "https routable allowed", remote: "https://192.168.1.5:9000", refused: false},
 	{name: "wss routable allowed", remote: "wss://192.168.1.5:9000", refused: false},
@@ -66,8 +67,11 @@ var policyCases = []struct {
 	{name: "ws routable refused", remote: "ws://10.0.0.4:9000", refused: true},
 }
 
+// TestRefusePlaintextToken checks the strict policy
+// (MINIO_INTERNODE_ALLOW_PLAINTEXT=off), where the refused column applies.
 func TestRefusePlaintextToken(t *testing.T) {
 	setLocalHostStubs(t)
+	t.Setenv(EnvInternodeAllowPlaintext, "off")
 	for _, tt := range policyCases {
 		t.Run(tt.name, func(t *testing.T) {
 			if got := RefusePlaintextTokenURL(tt.remote); got != tt.refused {
@@ -79,7 +83,7 @@ func TestRefusePlaintextToken(t *testing.T) {
 
 func TestRefusePlaintextTokenOptInValues(t *testing.T) {
 	setLocalHostStubs(t)
-	remote := "http://192.168.1.5:9000" // routable plaintext: refused by default
+	remote := "http://192.168.1.5:9000" // routable plaintext: refused under the strict policy
 	tests := []struct {
 		val     string
 		refused bool
@@ -89,7 +93,8 @@ func TestRefusePlaintextTokenOptInValues(t *testing.T) {
 		{val: "1", refused: false},
 		{val: "off", refused: true},
 		{val: "false", refused: true},
-		{val: "maybe", refused: true},
+		{val: "disabled", refused: true},
+		{val: "maybe", refused: true}, // unparseable: fails closed
 	}
 	for _, tt := range tests {
 		t.Run(tt.val, func(t *testing.T) {
@@ -113,6 +118,28 @@ func TestOptInRestoresOriginalBehavior(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			if RefusePlaintextTokenURL(tt.remote) {
 				t.Fatalf("with opt-in enabled, %q must not be refused (original behavior), but it was", tt.remote)
+			}
+		})
+	}
+}
+
+// TestDefaultAllowsPlaintext asserts that with MINIO_INTERNODE_ALLOW_PLAINTEXT
+// unset nothing is refused, so an existing http:// cluster keeps working after
+// an upgrade, while PlaintextOffHost still flags the off-host plaintext peers
+// so the server can warn about them.
+func TestDefaultAllowsPlaintext(t *testing.T) {
+	setLocalHostStubs(t)
+	t.Setenv(EnvInternodeAllowPlaintext, "")
+	os.Unsetenv(EnvInternodeAllowPlaintext)
+	for _, tt := range policyCases {
+		t.Run(tt.name, func(t *testing.T) {
+			if RefusePlaintextTokenURL(tt.remote) {
+				t.Fatalf("with the default policy, %q must not be refused, but it was", tt.remote)
+			}
+			// Under the strict policy exactly the off-host plaintext peers are
+			// refused, so PlaintextOffHost must match the refused column.
+			if got := PlaintextOffHost(tt.remote); got != tt.refused {
+				t.Fatalf("PlaintextOffHost(%q) = %v, want %v", tt.remote, got, tt.refused)
 			}
 		})
 	}

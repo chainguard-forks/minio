@@ -34,13 +34,17 @@ import (
 	"github.com/minio/pkg/v3/env"
 )
 
-// EnvInternodeAllowPlaintext is the environment variable that, when set to a
-// truthy value (on/true/1), permits sending the internode bearer token to
-// non-loopback peers over a plaintext (non-TLS) connection. This is a
-// supported but discouraged configuration for distributed clusters running
-// over HTTP on a trusted network; it must be opted into explicitly because the
-// token would otherwise refuse to leave the host in cleartext. Peers on this
-// host are always allowed and do not require it.
+// EnvInternodeAllowPlaintext controls whether the internode bearer token may be
+// sent to a peer on another host over a plaintext (non-TLS) connection.
+//
+// It defaults to on, so existing distributed clusters that run over http://
+// keep working after an upgrade: this fork only makes drop-in changes, and
+// refusing by default would stop such a cluster from starting. The server logs
+// a startup warning instead (see PlaintextOffHost). Setting it to off (or
+// false/0/disabled) turns on the strict policy: the token never leaves the host
+// in cleartext and a misconfigured cluster fails at startup. A value that
+// cannot be parsed also selects the strict policy. Peers on this host are
+// always allowed, whatever the setting.
 const EnvInternodeAllowPlaintext = "MINIO_INTERNODE_ALLOW_PLAINTEXT"
 
 // RefusePlaintextToken reports whether the internode bearer token must NOT be
@@ -52,7 +56,7 @@ const EnvInternodeAllowPlaintext = "MINIO_INTERNODE_ALLOW_PLAINTEXT"
 //   - the peer is on this host (loopback or one of this host's own interface
 //     addresses) — traffic is routed locally and never leaves the machine, so
 //     there is no on-path position from which to capture it, or
-//   - the operator has explicitly opted in via EnvInternodeAllowPlaintext.
+//   - EnvInternodeAllowPlaintext is on, which is the default.
 //
 // A nil URL, and any unknown or missing scheme, fails closed (refused).
 func RefusePlaintextToken(u *url.URL) bool {
@@ -80,6 +84,23 @@ func RefusePlaintextToken(u *url.URL) bool {
 // RefusePlaintextToken refuses an endpoint, so the guidance lives in one place.
 func PlaintextRefusedError(remote string) error {
 	return fmt.Errorf("refusing to send the internode auth token to %q over a plaintext (non-TLS) connection: use a TLS (https://) endpoint, a loopback peer, or set %s=on to allow plaintext internode on a trusted network", remote, EnvInternodeAllowPlaintext)
+}
+
+// PlaintextOffHost reports whether remote is a plaintext (http/ws) endpoint
+// on another host, whatever EnvInternodeAllowPlaintext says. The token sent to
+// such a peer crosses the network in cleartext; the server uses this to warn at
+// startup when the default allows it.
+func PlaintextOffHost(remote string) bool {
+	u, err := url.Parse(remote)
+	if err != nil {
+		return false
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http", "ws":
+		return !isLocalHost(u.Hostname())
+	default:
+		return false
+	}
 }
 
 // RefusePlaintextTokenURL is RefusePlaintextToken for a raw endpoint string
@@ -151,12 +172,15 @@ func isLocalHost(host string) bool {
 	return false
 }
 
-// allowPlaintext reports whether the operator has opted in to plaintext
-// (non-TLS) internode connections to non-loopback peers.
+// allowPlaintext reports whether plaintext (non-TLS) internode connections to
+// peers on other hosts are allowed. Unset means allowed (the default); an
+// unrecognized value selects the strict policy (fails closed).
 func allowPlaintext() bool {
 	// config.ParseBool is MinIO's canonical boolean-env parser (accepts
-	// on/true/1/enabled and their variants); an unset or unrecognized value
-	// fails closed.
-	v, _ := config.ParseBool(env.Get(EnvInternodeAllowPlaintext, config.EnableOff))
+	// on/true/1/enabled and off/false/0/disabled and their variants).
+	v, err := config.ParseBool(env.Get(EnvInternodeAllowPlaintext, config.EnableOn))
+	if err != nil {
+		return false
+	}
 	return v
 }

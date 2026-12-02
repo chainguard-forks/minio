@@ -845,11 +845,13 @@ func serverMain(ctx *cli.Context) {
 		if !globalEndpoints.HTTPS() && globalIsTLS {
 			logger.Fatal(config.ErrCertsAndHTTPEndpoints(nil), "Unable to start the server")
 		}
-		// Fail fast if any internode peer that is not on this host would receive
-		// the cluster auth token over a plaintext (non-TLS) connection without
-		// an explicit opt-in. Otherwise every internode request to that peer
-		// would be refused at runtime (see internal/internode). Peers on this
-		// host and the MINIO_INTERNODE_ALLOW_PLAINTEXT opt-in are exempt.
+		// Check every internode peer that is not on this host and would receive
+		// the cluster auth token over a plaintext (non-TLS) connection (see
+		// internal/internode). With MINIO_INTERNODE_ALLOW_PLAINTEXT=off (the
+		// strict policy) such a peer is refused at runtime, so fail fast here
+		// instead. By default plaintext stays allowed, so existing http://
+		// clusters keep working, and the server warns at the end of startup.
+		plaintextPeers := 0
 		for _, pool := range globalEndpoints {
 			for _, endpoint := range pool.Endpoints {
 				if endpoint.Type() != URLEndpointType {
@@ -857,12 +859,19 @@ func serverMain(ctx *cli.Context) {
 				}
 				if internode.RefusePlaintextTokenURL(endpoint.String()) {
 					logger.Fatal(
-						fmt.Errorf("internode endpoint %q would transmit the cluster auth token over a plaintext (non-TLS) connection; use https:// endpoints, or set %s=on to allow plaintext internode on a trusted network",
-							endpoint.String(), internode.EnvInternodeAllowPlaintext),
+						fmt.Errorf("internode endpoint %q would transmit the cluster auth token over a plaintext (non-TLS) connection, which %s=off forbids; use https:// endpoints, or unset %s to allow plaintext internode on a trusted network",
+							endpoint.String(), internode.EnvInternodeAllowPlaintext, internode.EnvInternodeAllowPlaintext),
 						"Unable to start the server",
 					)
 				}
+				if internode.PlaintextOffHost(endpoint.String()) {
+					plaintextPeers++
+				}
 			}
+		}
+		if plaintextPeers > 0 {
+			warnings = append(warnings, color.YellowBold("%d internode endpoint(s) on other hosts use plaintext http://, so the cluster auth token crosses the network unencrypted. Use https:// endpoints, or set %s=off to refuse plaintext internode connections",
+				plaintextPeers, internode.EnvInternodeAllowPlaintext))
 		}
 	}
 
