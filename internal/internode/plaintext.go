@@ -43,8 +43,9 @@ import (
 // a startup warning instead (see PlaintextOffHost). Setting it to off (or
 // false/0/disabled) turns on the strict policy: the token never leaves the host
 // in cleartext and a misconfigured cluster fails at startup. A value that
-// cannot be parsed also selects the strict policy. Peers on this host are
-// always allowed, whatever the setting.
+// cannot be parsed also selects the strict policy. An empty value (as templated
+// compose files and Helm values often produce) counts as unset. Peers on this
+// host are always allowed, whatever the setting.
 const EnvInternodeAllowPlaintext = "MINIO_INTERNODE_ALLOW_PLAINTEXT"
 
 // RefusePlaintextToken reports whether the internode bearer token must NOT be
@@ -53,10 +54,14 @@ const EnvInternodeAllowPlaintext = "MINIO_INTERNODE_ALLOW_PLAINTEXT"
 // and replay the token against privileged cluster APIs. It is refused unless:
 //
 //   - the scheme is already secure (https/wss), or
-//   - the peer is on this host (loopback or one of this host's own interface
-//     addresses) — traffic is routed locally and never leaves the machine, so
-//     there is no on-path position from which to capture it, or
-//   - EnvInternodeAllowPlaintext is on, which is the default.
+//   - EnvInternodeAllowPlaintext is on, which is the default, or
+//   - the peer is on this host (every address it resolves to is loopback or
+//     one of this host's own interface addresses): traffic is routed locally
+//     and never leaves the machine, so there is no on-path position from which
+//     to capture it.
+//
+// RefusePlaintextToken looks only at the peer's URL. A client that may route
+// the request through a proxy must use RefusePlaintextTokenVia instead.
 //
 // A nil URL, and any unknown or missing scheme, fails closed (refused).
 func RefusePlaintextToken(u *url.URL) bool {
@@ -68,16 +73,46 @@ func RefusePlaintextToken(u *url.URL) bool {
 		// Secure transport; the token is encrypted on the wire.
 		return false
 	case "http", "ws":
-		// Plaintext transport; allowed only for peers on this host or when the
-		// operator has explicitly opted in.
-		if isLocalHost(u.Hostname()) {
+		// Plaintext transport. Allowed by default; under the strict policy
+		// (EnvInternodeAllowPlaintext=off) allowed only for peers on this host.
+		// The setting is read first so the default mode never pays for a DNS
+		// lookup on every dial.
+		if allowPlaintext() {
 			return false
 		}
-		return !allowPlaintext()
+		return !isLocalHost(u.Hostname())
 	default:
 		// Unknown or missing scheme: fail closed rather than assume it is safe.
 		return true
 	}
+}
+
+// RefusePlaintextTokenVia is RefusePlaintextToken for a request to target that
+// the transport sends through proxy (nil means a direct connection, as
+// returned by http.Transport.Proxy).
+//
+// For an https/wss target the proxy only tunnels the TLS connection (HTTP
+// CONNECT), so the token stays encrypted end to end and the proxy does not
+// matter. For a plaintext target the proxy receives the request, token
+// included, and forwards it to the peer in cleartext, so under the strict
+// policy the proxy must also be on this host. Without this check a peer that
+// is exempt because it is on this host could still have its token carried
+// off-host by an environment proxy (HTTP_PROXY).
+func RefusePlaintextTokenVia(target, proxy *url.URL) bool {
+	if RefusePlaintextToken(target) {
+		return true
+	}
+	if proxy == nil {
+		return false
+	}
+	switch strings.ToLower(target.Scheme) {
+	case "https", "wss":
+		return false
+	}
+	if allowPlaintext() {
+		return false
+	}
+	return !isLocalHost(proxy.Hostname())
 }
 
 // PlaintextRefusedError builds the error both internode transports return when
@@ -143,12 +178,16 @@ var localInterfaceIPs = sync.OnceValue(func() map[string]struct{} {
 })
 
 // isLocalHost reports whether host refers to this machine: "localhost", a
-// loopback address, or a name/IP that resolves to one of this host's own
-// interface addresses. Traffic to such a host is routed locally and never
-// exposes the token on the wire, so it is exempt from the plaintext refusal.
-// This keeps single-host, multi-process deployments addressed by the host's own
-// routable name working over http://. A host that cannot be resolved is treated
-// as non-local (fails closed).
+// loopback address, or a name/IP whose resolved addresses are all loopback or
+// this host's own interface addresses. Traffic to such a host is routed
+// locally and never exposes the token on the wire, so it is exempt from the
+// plaintext refusal. This keeps single-host, multi-process deployments
+// addressed by the host's own routable name working over http://.
+//
+// Every resolved address must be local, not just one: the dialer may connect
+// to any of them, so a name that resolves to one local and one remote address
+// is treated as remote. A host that cannot be resolved, or resolves to no
+// addresses, is treated as non-local (fails closed).
 func isLocalHost(host string) bool {
 	if host == "" {
 		return false
@@ -160,27 +199,45 @@ func isLocalHost(host string) bool {
 	if err != nil {
 		return false
 	}
+	if len(ips) == 0 {
+		return false
+	}
 	local := localInterfaceIPs()
 	for _, ip := range ips {
 		if ip.IsLoopback() {
-			return true
+			continue
 		}
 		if _, ok := local[ip.String()]; ok {
-			return true
+			continue
 		}
-	}
-	return false
-}
-
-// allowPlaintext reports whether plaintext (non-TLS) internode connections to
-// peers on other hosts are allowed. Unset means allowed (the default); an
-// unrecognized value selects the strict policy (fails closed).
-func allowPlaintext() bool {
-	// config.ParseBool is MinIO's canonical boolean-env parser (accepts
-	// on/true/1/enabled and off/false/0/disabled and their variants).
-	v, err := config.ParseBool(env.Get(EnvInternodeAllowPlaintext, config.EnableOn))
-	if err != nil {
 		return false
 	}
-	return v
+	return true
+}
+
+// AllowPlaintextSetting reports whether plaintext (non-TLS) internode
+// connections to peers on other hosts are allowed. Unset or empty means allowed
+// (the default). A value that cannot be parsed returns false, so it selects the
+// strict policy (fails closed), together with the parse error so callers can
+// say why.
+func AllowPlaintextSetting() (bool, error) {
+	// env.Get trims the value and returns the default for an empty one, so an
+	// empty or whitespace-only setting counts as unset.
+	v := env.Get(EnvInternodeAllowPlaintext, "")
+	if v == "" {
+		return true, nil
+	}
+	// config.ParseBool is MinIO's canonical boolean-env parser (accepts
+	// on/true/1/enabled and off/false/0/disabled and their variants).
+	allow, err := config.ParseBool(v)
+	if err != nil {
+		return false, err
+	}
+	return allow, nil
+}
+
+// allowPlaintext is AllowPlaintextSetting without the parse error.
+func allowPlaintext() bool {
+	allow, _ := AllowPlaintextSetting()
+	return allow
 }

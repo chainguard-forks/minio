@@ -20,6 +20,7 @@ package internode
 import (
 	"fmt"
 	"net"
+	"net/url"
 	"os"
 	"testing"
 )
@@ -39,8 +40,16 @@ func setLocalHostStubs(t *testing.T) {
 		if ip := net.ParseIP(host); ip != nil {
 			return []net.IP{ip}, nil
 		}
-		if host == "myhost.local" {
+		switch host {
+		case "myhost.local":
 			return []net.IP{net.ParseIP("10.42.0.1")}, nil
+		case "mixed.local":
+			// One local and one remote address: the dialer may pick either.
+			return []net.IP{net.ParseIP("10.42.0.1"), net.ParseIP("192.168.1.5")}, nil
+		case "loopback-and-local.local":
+			return []net.IP{net.ParseIP("127.0.0.1"), net.ParseIP("10.42.0.1")}, nil
+		case "empty.local":
+			return nil, nil
 		}
 		return nil, fmt.Errorf("no such host: %s", host)
 	}
@@ -62,6 +71,9 @@ var policyCases = []struct {
 	{name: "http localhost allowed", remote: "http://localhost:9000", refused: false},
 	{name: "ws loopback allowed", remote: "ws://127.0.0.1:9000", refused: false},
 	{name: "http same-host routable allowed", remote: "http://myhost.local:9000", refused: false},
+	{name: "http same-host name with only local addresses allowed", remote: "http://loopback-and-local.local:9000", refused: false},
+	{name: "http name with one remote address refused", remote: "http://mixed.local:9000", refused: true},
+	{name: "http name resolving to nothing refused", remote: "http://empty.local:9000", refused: true},
 	{name: "http routable refused", remote: "http://192.168.1.5:9000", refused: true},
 	{name: "http routable dns-name refused", remote: "http://minio-2.internal:9000", refused: true},
 	{name: "ws routable refused", remote: "ws://10.0.0.4:9000", refused: true},
@@ -95,6 +107,8 @@ func TestRefusePlaintextTokenOptInValues(t *testing.T) {
 		{val: "false", refused: true},
 		{val: "disabled", refused: true},
 		{val: "maybe", refused: true}, // unparseable: fails closed
+		{val: "", refused: false},     // empty counts as unset (the default)
+		{val: "  ", refused: false},   // so does whitespace only
 	}
 	for _, tt := range tests {
 		t.Run(tt.val, func(t *testing.T) {
@@ -152,5 +166,80 @@ func TestRefusePlaintextTokenFailsClosed(t *testing.T) {
 	// An unparseable endpoint must also fail closed.
 	if !RefusePlaintextTokenURL("http://[::1") {
 		t.Fatal("unparseable endpoint must fail closed (refused)")
+	}
+}
+
+// TestDefaultSkipsResolution asserts that the default policy decides without
+// resolving the peer, so a grid dial does not pay for a DNS lookup.
+func TestDefaultSkipsResolution(t *testing.T) {
+	origLookup := lookupHostIPs
+	t.Cleanup(func() { lookupHostIPs = origLookup })
+	lookups := 0
+	lookupHostIPs = func(host string) ([]net.IP, error) {
+		lookups++
+		return nil, fmt.Errorf("no such host: %s", host)
+	}
+	t.Setenv(EnvInternodeAllowPlaintext, "") // empty counts as unset
+	if RefusePlaintextTokenURL("http://minio-2.internal:9000") {
+		t.Fatal("default policy must not refuse plaintext")
+	}
+	if lookups != 0 {
+		t.Fatalf("default policy resolved the peer %d time(s), want 0", lookups)
+	}
+}
+
+// TestAllowPlaintextSettingReportsParseError asserts that an unparseable value
+// selects the strict policy and reports why, so the startup check can say that
+// the value was not recognised rather than claiming it was "off".
+func TestAllowPlaintextSettingReportsParseError(t *testing.T) {
+	t.Setenv(EnvInternodeAllowPlaintext, "maybe")
+	if allow, err := AllowPlaintextSetting(); allow || err == nil {
+		t.Fatalf("AllowPlaintextSetting() = %v, %v; want false and a parse error", allow, err)
+	}
+	t.Setenv(EnvInternodeAllowPlaintext, "off")
+	if allow, err := AllowPlaintextSetting(); allow || err != nil {
+		t.Fatalf("AllowPlaintextSetting() = %v, %v; want false, nil", allow, err)
+	}
+}
+
+// TestRefusePlaintextTokenVia covers a request that the transport routes
+// through a proxy: a plaintext request to a same-host peer is forwarded by the
+// proxy in cleartext, so under the strict policy the proxy must be on this
+// host too. A TLS target is tunnelled and does not depend on the proxy.
+func TestRefusePlaintextTokenVia(t *testing.T) {
+	setLocalHostStubs(t)
+	mustParse := func(s string) *url.URL {
+		u, err := url.Parse(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return u
+	}
+	tests := []struct {
+		name    string
+		target  string
+		proxy   string // empty: direct
+		mode    string
+		refused bool
+	}{
+		{name: "strict local target direct", target: "http://myhost.local:9000", mode: "off", refused: false},
+		{name: "strict local target via remote proxy", target: "http://myhost.local:9000", proxy: "http://192.168.1.9:3128", mode: "off", refused: true},
+		{name: "strict local target via remote tls proxy", target: "http://myhost.local:9000", proxy: "https://192.168.1.9:3128", mode: "off", refused: true},
+		{name: "strict local target via local proxy", target: "http://myhost.local:9000", proxy: "http://127.0.0.1:3128", mode: "off", refused: false},
+		{name: "strict tls target via remote proxy", target: "https://192.168.1.5:9000", proxy: "http://192.168.1.9:3128", mode: "off", refused: false},
+		{name: "strict remote target direct", target: "http://192.168.1.5:9000", mode: "off", refused: true},
+		{name: "default local target via remote proxy", target: "http://myhost.local:9000", proxy: "http://192.168.1.9:3128", mode: "on", refused: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv(EnvInternodeAllowPlaintext, tt.mode)
+			var proxy *url.URL
+			if tt.proxy != "" {
+				proxy = mustParse(tt.proxy)
+			}
+			if got := RefusePlaintextTokenVia(mustParse(tt.target), proxy); got != tt.refused {
+				t.Fatalf("RefusePlaintextTokenVia(%q, %q) = %v, want %v", tt.target, tt.proxy, got, tt.refused)
+			}
+		})
 	}
 }

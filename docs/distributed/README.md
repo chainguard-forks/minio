@@ -88,8 +88,9 @@ Every internode (server-to-server) request carries a bearer token, derived from 
   export MINIO_INTERNODE_ALLOW_PLAINTEXT=off   # also accepts: false / 0 / disabled
   ```
 
-  With this set, MinIO never sends the internode token to a peer on another host over `http://`, and a distributed server configured that way fails at startup rather than forming the cluster. A value MinIO cannot parse has the same effect.
-- **Peers on the same host** are always allowed, since that traffic is routed locally and never leaves the machine. This covers loopback (`127.0.0.0/8`, `::1`, `localhost`) as well as any address bound to one of this host's own network interfaces.
+  With this set, MinIO never sends the internode token to a peer on another host over `http://`, and a distributed server configured that way fails at startup rather than forming the cluster. A value MinIO cannot parse has the same effect. An empty value counts as unset, so plaintext stays allowed.
+- **Peers on the same host** are always allowed, since that traffic is routed locally and never leaves the machine. This covers loopback (`127.0.0.0/8`, `::1`, `localhost`) as well as a name whose addresses are all bound to this host's own network interfaces. A name that also resolves to an address on another host is treated as another host.
+- With `MINIO_INTERNODE_ALLOW_PLAINTEXT=off`, a plaintext request to a same-host peer is also refused when an HTTP proxy from the environment (`HTTP_PROXY`) on another host would carry it, and the REST channels do not follow a redirect to a plaintext location on another host.
 
 ### Expanding existing distributed setup
 
