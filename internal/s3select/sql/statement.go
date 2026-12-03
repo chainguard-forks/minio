@@ -157,11 +157,14 @@ func parseLimit(v *LitValue) (int64, error) {
 // format (currently).
 //
 // A From keypath that resolves to an array produces one record per element.
-// Yielding lazily (rather than returning a fully materialized slice) means an
-// attacker-chosen keypath resolving to a very large array cannot allocate every
-// record at once: the consumer processes each record and stops early once the
-// query's LIMIT is reached, so memory stays bounded regardless of whether the
-// query has a WHERE clause or an aggregation.
+// The records are yielded one at a time rather than returned as a slice, so
+// the per-element record clones are not all held at once and the consumer can
+// stop early once the query's LIMIT is reached.
+//
+// This does not bound memory. The input record is already fully decoded, and
+// jsonpathEval builds the whole keypath result (for a wildcard, a slice with
+// every matching element) before the first record is yielded, so peak memory
+// still grows with the size of the input record and of the keypath result.
 func (e *SelectStatement) EvalFrom(format string, input Record) iter.Seq2[*Record, error] {
 	return func(yield func(*Record, error) bool) {
 		if !e.selectAST.From.HasKeypath() {
@@ -233,8 +236,8 @@ func (e *SelectStatement) EvalFrom(format string, input Record) iter.Seq2[*Recor
 }
 
 // yieldFromArray expands the array produced by a From keypath into one record
-// per element, yielding each in turn. Materializing a single record at a time
-// keeps memory bounded even for a very large array; the consumer stops the
+// per element, yielding each in turn. Only one cloned record is live at a time
+// (the array itself is already in memory, see EvalFrom); the consumer stops the
 // iteration (yield returns false) once it has all the records it needs.
 //
 // The original implementation built the whole slice up front and returned
