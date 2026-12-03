@@ -744,6 +744,44 @@ func initializeLogRotate(ctx *cli.Context) (io.WriteCloser, error) {
 }
 
 // serverMain handler called for 'minio server' command.
+// checkInternodePlaintext checks the internode endpoints of a distributed
+// setup against the internode plaintext policy (see internal/internode).
+//
+// Under the strict policy (MINIO_INTERNODE_ALLOW_PLAINTEXT=off, or a value that
+// cannot be parsed) a peer on another host reached over http:// would be
+// refused at runtime, so it returns an error and the server fails fast instead
+// of starting a cluster that cannot form. By default plaintext stays allowed,
+// so existing http:// clusters keep working, and it returns a warning naming
+// how many hosts would receive the token unencrypted (empty if none).
+func checkInternodePlaintext(endpoints EndpointServerPools) (warning string, err error) {
+	allow, parseErr := internode.AllowPlaintextSetting()
+	offHosts := map[string]struct{}{}
+	for _, pool := range endpoints {
+		for _, endpoint := range pool.Endpoints {
+			if endpoint.Type() != URLEndpointType {
+				continue
+			}
+			if internode.RefusePlaintextTokenURL(endpoint.String()) {
+				reason := fmt.Sprintf("which %s=off forbids", internode.EnvInternodeAllowPlaintext)
+				if parseErr != nil {
+					reason = fmt.Sprintf("which the strict policy forbids (%s=%q is not a recognised value, so the strict policy applies)",
+						internode.EnvInternodeAllowPlaintext, env.Get(internode.EnvInternodeAllowPlaintext, ""))
+				}
+				return "", fmt.Errorf("internode endpoint %q would transmit the cluster auth token over a plaintext (non-TLS) connection, %s; use https:// endpoints, or unset %s to allow plaintext internode on a trusted network",
+					endpoint.String(), reason, internode.EnvInternodeAllowPlaintext)
+			}
+			if allow && internode.PlaintextOffHost(endpoint.String()) {
+				offHosts[endpoint.Host] = struct{}{}
+			}
+		}
+	}
+	if len(offHosts) == 0 {
+		return "", nil
+	}
+	return fmt.Sprintf("%d internode peer(s) on other hosts use plaintext http://, so the cluster auth token crosses the network unencrypted. Use https:// endpoints, or set %s=off to refuse plaintext internode connections",
+		len(offHosts), internode.EnvInternodeAllowPlaintext), nil
+}
+
 func serverMain(ctx *cli.Context) {
 	r := rand.New(rand.NewSource(time.Now().UnixNano()))
 
@@ -847,31 +885,13 @@ func serverMain(ctx *cli.Context) {
 		}
 		// Check every internode peer that is not on this host and would receive
 		// the cluster auth token over a plaintext (non-TLS) connection (see
-		// internal/internode). With MINIO_INTERNODE_ALLOW_PLAINTEXT=off (the
-		// strict policy) such a peer is refused at runtime, so fail fast here
-		// instead. By default plaintext stays allowed, so existing http://
-		// clusters keep working, and the server warns at the end of startup.
-		plaintextPeers := 0
-		for _, pool := range globalEndpoints {
-			for _, endpoint := range pool.Endpoints {
-				if endpoint.Type() != URLEndpointType {
-					continue
-				}
-				if internode.RefusePlaintextTokenURL(endpoint.String()) {
-					logger.Fatal(
-						fmt.Errorf("internode endpoint %q would transmit the cluster auth token over a plaintext (non-TLS) connection, which %s=off forbids; use https:// endpoints, or unset %s to allow plaintext internode on a trusted network",
-							endpoint.String(), internode.EnvInternodeAllowPlaintext, internode.EnvInternodeAllowPlaintext),
-						"Unable to start the server",
-					)
-				}
-				if internode.PlaintextOffHost(endpoint.String()) {
-					plaintextPeers++
-				}
-			}
+		// internal/internode and checkInternodePlaintext).
+		warning, err := checkInternodePlaintext(globalEndpoints)
+		if err != nil {
+			logger.Fatal(err, "Unable to start the server")
 		}
-		if plaintextPeers > 0 {
-			warnings = append(warnings, color.YellowBold("%d internode endpoint(s) on other hosts use plaintext http://, so the cluster auth token crosses the network unencrypted. Use https:// endpoints, or set %s=off to refuse plaintext internode connections",
-				plaintextPeers, internode.EnvInternodeAllowPlaintext))
+		if warning != "" {
+			warnings = append(warnings, color.YellowBold("%s", warning))
 		}
 	}
 
