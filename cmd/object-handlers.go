@@ -3461,6 +3461,25 @@ func (d *discardResponseWriter) Write(p []byte) (int, error) { return len(p), ni
 
 func (d *discardResponseWriter) WriteHeader(int) {}
 
+// runSelectRestore evaluates the SELECT of a background restore?select over
+// rsc and drains its output. The output is not returned to any client, so it is
+// discarded as it is produced (discardResponseWriter) and body logging stays
+// off, so an arbitrarily large result set is never buffered on the server.
+//
+// The handler has already answered the client when this runs, so it has no
+// http.ResponseWriter to write an error to: it returns the error for the caller
+// to log. It returns the recorder it drained into so tests can check what was
+// produced and what was kept.
+func runSelectRestore(sp *s3select.S3Select, rsc io.ReadSeekCloser) (*xhttp.ResponseRecorder, error) {
+	if err := sp.Open(rsc); err != nil {
+		return nil, err
+	}
+	defer sp.Close()
+	rw := xhttp.NewResponseRecorder(&discardResponseWriter{})
+	sp.Evaluate(rw)
+	return rw, nil
+}
+
 // RestoreObjectHandler - POST restore object handler.
 // ----------
 func (api objectAPIHandlers) PostRestoreObjectHandler(w http.ResponseWriter, r *http.Request) {
@@ -3608,20 +3627,13 @@ func (api objectAPIHandlers) PostRestoreObjectHandler(w http.ResponseWriter, r *
 				actualSize,
 			)
 			defer objectRSC.Close()
-			if err = rreq.SelectParameters.Open(objectRSC); err != nil {
-				s3LogIf(rctx, fmt.Errorf("unable to open SELECT parameters for restore of %s/%s: %w", bucket, object, err))
-				return
-			}
 			// The SELECT output of a background restore is not returned to any
 			// client, so it must be drained without buffering it in memory: an
 			// authenticated restore?select could otherwise buffer an
-			// arbitrarily large result set and exhaust the node's RAM. Discard
-			// the bytes (discardResponseWriter) and leave body logging off so
-			// ResponseRecorder does not retain the output either.
-			nr := &discardResponseWriter{}
-			rw := xhttp.NewResponseRecorder(nr)
-			rreq.SelectParameters.Evaluate(rw)
-			rreq.SelectParameters.Close()
+			// arbitrarily large result set and exhaust the node's RAM.
+			if _, err = runSelectRestore(&rreq.SelectParameters.S3Select, objectRSC); err != nil {
+				s3LogIf(rctx, fmt.Errorf("unable to open SELECT parameters for restore of %s/%s: %w", bucket, object, err))
+			}
 			return
 		}
 		opts := ObjectOptions{
