@@ -130,3 +130,46 @@ func TestGetConditionValuesPreservesRequestKeys(t *testing.T) {
 		t.Fatalf("expected request header to be preserved as condition value, got %v", got)
 	}
 }
+
+// TestGetConditionValuesReservesAbsentClaims asserts that a request header or
+// query parameter cannot supply the value of a supported claim condition
+// (jwt:*, ldap:*) that the credential does not carry, or carries with a
+// non-string value. Those keys must only ever come from the authenticated
+// identity, so they resolve to nothing rather than to the request's value.
+func TestGetConditionValuesReservesAbsentClaims(t *testing.T) {
+	const attacker = "admin@corp.example"
+	tests := []struct {
+		name       string
+		headerKey  string
+		queryKey   string
+		conditionK string
+		claims     map[string]any
+	}{
+		{name: "header cannot fill absent jwt:email", headerKey: "Email", conditionK: "email", claims: map[string]any{"sub": "u1"}},
+		{name: "query cannot fill absent jwt:email", queryKey: "email", conditionK: "email", claims: map[string]any{"sub": "u1"}},
+		{name: "header cannot fill jwt:email without any claims", headerKey: "Email", conditionK: "email"},
+		{name: "query cannot fill absent jwt:preferred_username", queryKey: "preferred_username", conditionK: "preferred_username", claims: map[string]any{"sub": "u1"}},
+		{name: "query cannot fill absent ldap:user", queryKey: "user", conditionK: "user", claims: map[string]any{"ldapUsername": "u1"}},
+		{name: "header cannot fill non-string jwt:aud", headerKey: "Aud", conditionK: "aud", claims: map[string]any{"aud": []any{"a", "b"}}},
+		{name: "query cannot fill non-string custom claim", queryKey: "tenant", conditionK: "tenant", claims: map[string]any{"tenant": 42}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			target := "/bucket/object"
+			if tt.queryKey != "" {
+				target += "?" + tt.queryKey + "=" + attacker
+			}
+			r := httptest.NewRequest(http.MethodGet, target, nil)
+			if err := r.ParseForm(); err != nil {
+				t.Fatalf("ParseForm: %v", err)
+			}
+			if tt.headerKey != "" {
+				r.Header.Set(tt.headerKey, attacker)
+			}
+			args := getConditionValues(r, "", auth.Credentials{AccessKey: "ak", Claims: tt.claims})
+			if got := resolveConditionValue(args, tt.conditionK); len(got) != 0 {
+				t.Fatalf("condition %q resolved to %v; a request-supplied value must not fill a claim key", tt.conditionK, got)
+			}
+		})
+	}
+}

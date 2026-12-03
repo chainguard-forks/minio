@@ -34,6 +34,7 @@ import (
 	miniogopolicy "github.com/minio/minio-go/v7/pkg/policy"
 	"github.com/minio/minio-go/v7/pkg/tags"
 	"github.com/minio/pkg/v3/policy"
+	"github.com/minio/pkg/v3/policy/condition"
 )
 
 // PolicySys - policy subsystem.
@@ -99,6 +100,20 @@ var reservedConditionKeys = map[string]struct{}{
 	"signatureage":       {},
 	"groups":             {},
 }
+
+// reservedClaimKeys are the condition key names (prefix stripped, lower-cased)
+// of every supported identity claim: the jwt:* keys and the ldap:* keys. They
+// are reserved whether or not the credential carries the claim, and whatever
+// the claim's type, so a request header or query parameter can never supply a
+// value for a claim condition that the authenticated identity does not.
+var reservedClaimKeys = func() map[string]struct{} {
+	keys := map[string]struct{}{}
+	names := append([]condition.KeyName{condition.LDAPUser, condition.LDAPUsername, condition.LDAPGroups}, condition.JWTKeys...)
+	for _, k := range names {
+		keys[strings.ToLower(k.Name())] = struct{}{}
+	}
+	return keys
+}()
 
 func getConditionValues(r *http.Request, lc string, cred auth.Credentials) map[string][]string {
 	currTime := UTCNow()
@@ -210,14 +225,20 @@ func getConditionValues(r *http.Request, lc string, cred auth.Credentials) map[s
 	// "email" via http.CanonicalHeaderKey to "Email"), so an attacker header or
 	// query parameter named "Email" would otherwise shadow the trusted claim
 	// value and spoof the identity.
-	claimKeys := make(map[string]struct{}, len(claims)+1)
+	//
+	// The keys of all supported claims are reserved up front (reservedClaimKeys)
+	// so that a claim the credential lacks, or carries as a non-string, cannot
+	// be filled in from the request either. Every claim the credential does
+	// carry is reserved too, whatever its type, which covers custom claims.
+	claimKeys := make(map[string]struct{}, len(reservedClaimKeys)+len(claims)+1)
+	maps.Copy(claimKeys, reservedClaimKeys)
 
 	// Add all string claims (trimming any LDAP-specific prefix).
 	for k, v := range claims {
+		ck := strings.ToLower(strings.TrimPrefix(k, "ldap"))
+		claimKeys[ck] = struct{}{}
 		if vStr, ok := v.(string); ok {
-			ck := strings.ToLower(strings.TrimPrefix(k, "ldap"))
 			args[ck] = []string{vStr}
-			claimKeys[ck] = struct{}{}
 		}
 	}
 
