@@ -116,7 +116,7 @@ func TestStrictRefusesOffHostPlaintext(t *testing.T) {
 }
 
 // TestDefaultAllowsOffHostPlaintext asserts that the default policy keeps the
-// pre-existing behaviour: the client dials the http:// peer.
+// pre-existing behavior: the client dials the http:// peer.
 func TestDefaultAllowsOffHostPlaintext(t *testing.T) {
 	t.Setenv(internode.EnvInternodeAllowPlaintext, "")
 	tr, dialed := recordingTransport(nil)

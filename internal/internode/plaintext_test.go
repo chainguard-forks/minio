@@ -190,7 +190,7 @@ func TestDefaultSkipsResolution(t *testing.T) {
 
 // TestAllowPlaintextSettingReportsParseError asserts that an unparseable value
 // selects the strict policy and reports why, so the startup check can say that
-// the value was not recognised rather than claiming it was "off".
+// the value was not recognized rather than claiming it was "off".
 func TestAllowPlaintextSettingReportsParseError(t *testing.T) {
 	t.Setenv(EnvInternodeAllowPlaintext, "maybe")
 	if allow, err := AllowPlaintextSetting(); allow || err == nil {
@@ -205,7 +205,7 @@ func TestAllowPlaintextSettingReportsParseError(t *testing.T) {
 // TestRefusePlaintextTokenVia covers a request that the transport routes
 // through a proxy: a plaintext request to a same-host peer is forwarded by the
 // proxy in cleartext, so under the strict policy the proxy must be on this
-// host too. A TLS target is tunnelled and does not depend on the proxy.
+// host too. A TLS target is tunneled and does not depend on the proxy.
 func TestRefusePlaintextTokenVia(t *testing.T) {
 	setLocalHostStubs(t)
 	mustParse := func(s string) *url.URL {

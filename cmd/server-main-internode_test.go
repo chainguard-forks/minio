@@ -80,7 +80,7 @@ func TestCheckInternodePlaintext(t *testing.T) {
 			name:    "unparseable value says so instead of naming =off",
 			mode:    "maybe",
 			pools:   plaintext,
-			wantErr: `MINIO_INTERNODE_ALLOW_PLAINTEXT="maybe" is not a recognised value`,
+			wantErr: `MINIO_INTERNODE_ALLOW_PLAINTEXT="maybe" is not a recognized value`,
 		},
 		{
 			name:  "strict with TLS endpoints starts",

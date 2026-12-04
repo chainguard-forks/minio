@@ -764,7 +764,7 @@ func checkInternodePlaintext(endpoints EndpointServerPools) (warning string, err
 			if internode.RefusePlaintextTokenURL(endpoint.String()) {
 				reason := fmt.Sprintf("which %s=off forbids", internode.EnvInternodeAllowPlaintext)
 				if parseErr != nil {
-					reason = fmt.Sprintf("which the strict policy forbids (%s=%q is not a recognised value, so the strict policy applies)",
+					reason = fmt.Sprintf("which the strict policy forbids (%s=%q is not a recognized value, so the strict policy applies)",
 						internode.EnvInternodeAllowPlaintext, env.Get(internode.EnvInternodeAllowPlaintext, ""))
 				}
 				return "", fmt.Errorf("internode endpoint %q would transmit the cluster auth token over a plaintext (non-TLS) connection, %s; use https:// endpoints, or unset %s to allow plaintext internode on a trusted network",
