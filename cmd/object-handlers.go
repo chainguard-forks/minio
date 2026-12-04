@@ -27,7 +27,6 @@ import (
 	"io"
 	"maps"
 	"net/http"
-	"net/http/httptest"
 	"net/textproto"
 	"net/url"
 	"os"
@@ -3442,6 +3441,45 @@ func (api objectAPIHandlers) DeleteObjectTaggingHandler(w http.ResponseWriter, r
 	})
 }
 
+// discardResponseWriter is a no-op http.ResponseWriter that drains all
+// writes without retaining them in memory. It is used to consume the output
+// of a background S3 Select restore, which is never streamed back to any
+// client, so that an arbitrarily large result set cannot be buffered on the
+// server and exhaust its memory.
+type discardResponseWriter struct {
+	header http.Header
+}
+
+func (d *discardResponseWriter) Header() http.Header {
+	if d.header == nil {
+		d.header = http.Header{}
+	}
+	return d.header
+}
+
+func (d *discardResponseWriter) Write(p []byte) (int, error) { return len(p), nil }
+
+func (d *discardResponseWriter) WriteHeader(int) {}
+
+// runSelectRestore evaluates the SELECT of a background restore?select over
+// rsc and drains its output. The output is not returned to any client, so it is
+// discarded as it is produced (discardResponseWriter) and body logging stays
+// off, so an arbitrarily large result set is never buffered on the server.
+//
+// The handler has already answered the client when this runs, so it has no
+// http.ResponseWriter to write an error to: it returns the error for the caller
+// to log. It returns the recorder it drained into so tests can check what was
+// produced and what was kept.
+func runSelectRestore(sp *s3select.S3Select, rsc io.ReadSeekCloser) (*xhttp.ResponseRecorder, error) {
+	if err := sp.Open(rsc); err != nil {
+		return nil, err
+	}
+	defer sp.Close()
+	rw := xhttp.NewResponseRecorder(&discardResponseWriter{})
+	sp.Evaluate(rw)
+	return rw, nil
+}
+
 // RestoreObjectHandler - POST restore object handler.
 // ----------
 func (api objectAPIHandlers) PostRestoreObjectHandler(w http.ResponseWriter, r *http.Request) {
@@ -3565,9 +3603,14 @@ func (api objectAPIHandlers) PostRestoreObjectHandler(w http.ResponseWriter, r *
 	go func() {
 		rctx := GlobalContext
 		if !rreq.SelectParameters.IsEmpty() {
+			// The response to the client has already been sent and the handler
+			// has returned, so w is no longer usable here: any error in this
+			// background SELECT restore must be logged, not written to w
+			// (writing would race the completed request and emit a superfluous
+			// WriteHeader).
 			actualSize, err := objInfo.GetActualSize()
 			if err != nil {
-				writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+				s3LogIf(rctx, fmt.Errorf("unable to compute size for SELECT restore of %s/%s: %w", bucket, object, err))
 				return
 			}
 
@@ -3584,29 +3627,13 @@ func (api objectAPIHandlers) PostRestoreObjectHandler(w http.ResponseWriter, r *
 				actualSize,
 			)
 			defer objectRSC.Close()
-			if err = rreq.SelectParameters.Open(objectRSC); err != nil {
-				if serr, ok := err.(s3select.SelectError); ok {
-					encodedErrorResponse := encodeResponse(APIErrorResponse{
-						Code:       serr.ErrorCode(),
-						Message:    serr.ErrorMessage(),
-						BucketName: bucket,
-						Key:        object,
-						Resource:   r.URL.Path,
-						RequestID:  w.Header().Get(xhttp.AmzRequestID),
-						HostID:     globalDeploymentID(),
-					})
-					writeResponse(w, serr.HTTPStatusCode(), encodedErrorResponse, mimeXML)
-				} else {
-					writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
-				}
-				return
+			// The SELECT output of a background restore is not returned to any
+			// client, so it must be drained without buffering it in memory: an
+			// authenticated restore?select could otherwise buffer an
+			// arbitrarily large result set and exhaust the node's RAM.
+			if _, err = runSelectRestore(&rreq.SelectParameters.S3Select, objectRSC); err != nil {
+				s3LogIf(rctx, fmt.Errorf("unable to open SELECT parameters for restore of %s/%s: %w", bucket, object, err))
 			}
-			nr := httptest.NewRecorder()
-			rw := xhttp.NewResponseRecorder(nr)
-			rw.LogErrBody = true
-			rw.LogAllBody = true
-			rreq.SelectParameters.Evaluate(rw)
-			rreq.SelectParameters.Close()
 			return
 		}
 		opts := ObjectOptions{

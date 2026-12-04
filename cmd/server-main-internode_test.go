@@ -1,0 +1,117 @@
+// Copyright (c) 2015-2024 MinIO, Inc.
+//
+// This file is part of MinIO Object Storage stack
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program.  If not, see <http://www.gnu.org/licenses/>.
+
+package cmd
+
+import (
+	"net/url"
+	"strings"
+	"testing"
+
+	"github.com/chainguard-forks/minio/internal/internode"
+)
+
+// internodeTestPools builds endpoint pools from raw endpoint URLs. The remote
+// hosts are in TEST-NET-1 (RFC 5737), so they are never this host.
+func internodeTestPools(t *testing.T, raw ...string) EndpointServerPools {
+	t.Helper()
+	var eps Endpoints
+	for _, r := range raw {
+		u, err := url.Parse(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		eps = append(eps, Endpoint{URL: u})
+	}
+	return EndpointServerPools{{Endpoints: eps}}
+}
+
+func TestCheckInternodePlaintext(t *testing.T) {
+	plaintext := internodeTestPools(t,
+		"http://127.0.0.1:9000/d1", // this host: never counted or refused
+		"http://192.0.2.10:9000/d1",
+		"http://192.0.2.10:9000/d2", // same host as above: counted once
+		"http://192.0.2.11:9000/d1",
+	)
+	tlsOnly := internodeTestPools(t,
+		"https://192.0.2.10:9000/d1",
+		"https://192.0.2.11:9000/d1",
+	)
+
+	tests := []struct {
+		name        string
+		mode        string
+		pools       EndpointServerPools
+		wantWarning string // substring; empty means no warning
+		wantErr     string // substring; empty means no error
+	}{
+		{
+			name:        "default warns about off-host plaintext peers",
+			mode:        "",
+			pools:       plaintext,
+			wantWarning: "2 internode peer(s) on other hosts use plaintext http://",
+		},
+		{
+			name:  "default with TLS endpoints is silent",
+			mode:  "",
+			pools: tlsOnly,
+		},
+		{
+			name:    "strict refuses off-host plaintext peers",
+			mode:    "off",
+			pools:   plaintext,
+			wantErr: internode.EnvInternodeAllowPlaintext + "=off forbids",
+		},
+		{
+			name:    "unparseable value says so instead of naming =off",
+			mode:    "maybe",
+			pools:   plaintext,
+			wantErr: `MINIO_INTERNODE_ALLOW_PLAINTEXT="maybe" is not a recognized value`,
+		},
+		{
+			name:  "strict with TLS endpoints starts",
+			mode:  "off",
+			pools: tlsOnly,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv(internode.EnvInternodeAllowPlaintext, tt.mode)
+			warning, err := checkInternodePlaintext(tt.pools)
+			switch {
+			case tt.wantErr != "":
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("error = %v, want it to contain %q", err, tt.wantErr)
+				}
+				if strings.Contains(err.Error(), "=off forbids") && tt.mode != "off" {
+					t.Fatalf("error names =off although the value was %q: %v", tt.mode, err)
+				}
+			case err != nil:
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if tt.wantWarning == "" {
+				if warning != "" {
+					t.Fatalf("unexpected warning %q", warning)
+				}
+				return
+			}
+			if !strings.Contains(warning, tt.wantWarning) || !strings.Contains(warning, internode.EnvInternodeAllowPlaintext+"=off") {
+				t.Fatalf("warning = %q, want it to contain %q and name the setting", warning, tt.wantWarning)
+			}
+		})
+	}
+}

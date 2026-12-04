@@ -35,6 +35,7 @@ import (
 	"time"
 
 	xhttp "github.com/chainguard-forks/minio/internal/http"
+	"github.com/chainguard-forks/minio/internal/internode"
 	"github.com/chainguard-forks/minio/internal/logger"
 	"github.com/chainguard-forks/minio/internal/mcontext"
 	xnet "github.com/minio/pkg/v3/net"
@@ -99,6 +100,16 @@ type Client struct {
 	httpClient *http.Client
 	url        *url.URL
 	auth       func() string
+
+	// authTokenRefused is set at construction when the strict internode policy
+	// (MINIO_INTERNODE_ALLOW_PLAINTEXT=off) forbids sending the bearer token on
+	// the route this client uses: a plaintext connection to a peer that is not
+	// on this host, or a plaintext request forwarded by a proxy that is not on
+	// this host. The scheme, host and transport are fixed for the client's
+	// lifetime, so the decision (which may resolve the host) is made once here
+	// rather than on every request. Redirects are checked as they happen (see
+	// NewClient).
+	authTokenRefused error
 
 	sync.RWMutex // mutex for lastErr
 	lastErr      error
@@ -190,6 +201,14 @@ func (c *Client) newRequest(ctx context.Context, method string, u url.URL, body 
 	}
 
 	if c.auth != nil {
+		// Under the strict policy, never transmit the internode bearer token
+		// over a plaintext connection that leaves this host: it authenticates
+		// privileged cluster APIs and would be captured/replayed by an on-path
+		// attacker. The decision is computed once at construction
+		// (authTokenRefused).
+		if c.authTokenRefused != nil {
+			return nil, c.authTokenRefused
+		}
 		req.Header.Set("Authorization", "Bearer "+c.auth())
 	}
 	req.Header.Set("X-Minio-Time", strconv.FormatInt(time.Now().UnixNano(), 10))
@@ -421,11 +440,64 @@ func NewClient(uu *url.URL, tr http.RoundTripper, auth func() string) *Client {
 		clnt.lastErrTime = time.Now()
 	}
 
+	if auth != nil {
+		// Decide once whether the internode auth token may cross the route
+		// this client dials: the peer itself, or the proxy the transport
+		// sends the request through.
+		clnt.authTokenRefused = clnt.refuseTokenRoute(u)
+
+		// net/http re-sends the Authorization header when a redirect stays on
+		// the same host, including an https -> http downgrade, so check every
+		// redirect target against the same policy before following it.
+		clnt.httpClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("stopped after 10 redirects")
+			}
+			return clnt.refuseTokenRoute(req.URL)
+		}
+	}
+
 	if clnt.HealthCheckFn != nil {
 		// make connection pre-emptively.
 		go clnt.HealthCheckFn()
 	}
 	return clnt
+}
+
+// refuseTokenRoute returns an error when the internode policy forbids sending
+// the bearer token to target over the route the transport would use for it,
+// taking the transport's proxy (for example HTTP_PROXY from the environment)
+// into account. It returns nil when the token may be sent.
+func (c *Client) refuseTokenRoute(target *url.URL) error {
+	if target == nil {
+		return internode.PlaintextRefusedError("")
+	}
+	var proxy *url.URL
+	switch tr := c.httpClient.Transport.(type) {
+	case *http.Transport:
+		if tr.Proxy != nil {
+			p, err := tr.Proxy(&http.Request{Method: http.MethodPost, URL: target, Header: http.Header{}})
+			if err != nil {
+				// The route cannot be worked out: fail closed.
+				return fmt.Errorf("%w (unable to determine the proxy: %v)", internode.PlaintextRefusedError(target.String()), err)
+			}
+			proxy = p
+		}
+	case nil:
+		// http.DefaultTransport, which uses the environment proxy.
+		p, err := http.ProxyFromEnvironment(&http.Request{Method: http.MethodPost, URL: target, Header: http.Header{}})
+		if err != nil {
+			return fmt.Errorf("%w (unable to determine the proxy: %v)", internode.PlaintextRefusedError(target.String()), err)
+		}
+		proxy = p
+	default:
+		// Another RoundTripper: its routing cannot be inspected, so treat it
+		// as a direct connection. Internode clients always use *http.Transport.
+	}
+	if internode.RefusePlaintextTokenVia(target, proxy) {
+		return internode.PlaintextRefusedError(target.String())
+	}
+	return nil
 }
 
 // IsOnline returns whether the client is likely to be online.

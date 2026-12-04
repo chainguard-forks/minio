@@ -505,6 +505,12 @@ func TestJSONQueries(t *testing.T) {
 			withJSON:   `{ "person": [ { "Id": 1, "Name": "Anshu", "Address": "Templestowe", "Car": "Jeep" }, { "Id": 2, "Name": "Ben Mostafa", "Address": "Las Vegas", "Car": "Mustang" }, { "Id": 3, "Name": "Rohan Wood", "Address": "Wooddon", "Car": "VW" } ] }`,
 		},
 		{
+			name:       "from-array-where-limit",
+			query:      `select * from s3object[*].person[*] as p where p.Id > 1 limit 1`,
+			wantResult: `{"Id":2,"Name":"Ben Mostafa","Address":"Las Vegas","Car":"Mustang"}`,
+			withJSON:   `{ "person": [ { "Id": 1, "Name": "Anshu", "Address": "Templestowe", "Car": "Jeep" }, { "Id": 2, "Name": "Ben Mostafa", "Address": "Las Vegas", "Car": "Mustang" }, { "Id": 3, "Name": "Rohan Wood", "Address": "Wooddon", "Car": "VW" } ] }`,
+		},
+		{
 			name:       "lower-case-is",
 			query:      `select * from s3object[*] as s where s.request.header['User-Agent'] is not null`,
 			wantResult: `{"request":{"uri":"/1","header":{"User-Agent":"test"}}}`,

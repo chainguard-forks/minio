@@ -598,12 +598,11 @@ OuterLoop:
 			break
 		}
 
-		var inputRecords []*sql.Record
-		if inputRecords, err = s3Select.statement.EvalFrom(s3Select.Input.format, rec); err != nil {
-			break
-		}
-
-		for _, inputRecord := range inputRecords {
+		for inputRecord, ferr := range s3Select.statement.EvalFrom(s3Select.Input.format, rec) {
+			if ferr != nil {
+				err = ferr
+				break OuterLoop
+			}
 			if s3Select.statement.IsAggregated() {
 				if err = s3Select.statement.AggregateRow(*inputRecord); err != nil {
 					break OuterLoop

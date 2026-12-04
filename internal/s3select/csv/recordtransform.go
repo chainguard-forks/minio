@@ -64,8 +64,11 @@ func (rr *recordTransform) Read(p []byte) (n int, err error) {
 	}
 
 	// 2 characters...
-	for idx := 0; idx < len(p); {
-		i := bytes.Index(p[idx:], rr.recordDelimiter)
+	// Scan only the bytes actually read (p[:n]); scanning the full buffer
+	// (len(p)) can match stale tail bytes in a reused buffer and drive n below
+	// zero, panicking at the p[n-1] access below.
+	for idx := 0; idx < n; {
+		i := bytes.Index(p[idx:n], rr.recordDelimiter)
 		if i < 0 {
 			break
 		}
@@ -76,7 +79,7 @@ func (rr *recordTransform) Read(p []byte) (n int, err error) {
 		n--
 	}
 
-	if p[n-1] != rr.recordDelimiter[0] {
+	if n == 0 || p[n-1] != rr.recordDelimiter[0] {
 		return n, nil
 	}
 
