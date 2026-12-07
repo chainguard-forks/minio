@@ -511,6 +511,17 @@ func TestJSONQueries(t *testing.T) {
 			withJSON:   `{ "person": [ { "Id": 1, "Name": "Anshu", "Address": "Templestowe", "Car": "Jeep" }, { "Id": 2, "Name": "Ben Mostafa", "Address": "Las Vegas", "Car": "Mustang" }, { "Id": 3, "Name": "Rohan Wood", "Address": "Wooddon", "Car": "VW" } ] }`,
 		},
 		{
+			// The FROM array is expanded lazily, so evaluation stops at the
+			// LIMIT: the scalar after the second element, which cannot be
+			// turned into a record, is never reached. Code that builds (or
+			// validates) every element's record before yielding the first
+			// fails the whole query on that scalar instead.
+			name:       "from-array-limit-stops-before-bad-element",
+			query:      `select * from s3object[*].person[*] as p where p.Id > 1 limit 1`,
+			wantResult: `{"Id":2,"Name":"Ben Mostafa"}`,
+			withJSON:   `{ "person": [ { "Id": 1, "Name": "Anshu" }, { "Id": 2, "Name": "Ben Mostafa" }, 3 ] }`,
+		},
+		{
 			name:       "lower-case-is",
 			query:      `select * from s3object[*] as s where s.request.header['User-Agent'] is not null`,
 			wantResult: `{"request":{"uri":"/1","header":{"User-Agent":"test"}}}`,

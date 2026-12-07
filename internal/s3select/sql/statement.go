@@ -237,27 +237,16 @@ func (e *SelectStatement) EvalFrom(format string, input Record) iter.Seq2[*Recor
 
 // yieldFromArray expands the array produced by a From keypath into one record
 // per element, yielding each in turn. Only one cloned record is live at a time
-// (the array itself is already in memory, see EvalFrom); the consumer stops the
-// iteration (yield returns false) once it has all the records it needs.
+// (the array itself is already in memory, see EvalFrom), and the consumer stops
+// the iteration (yield returns false) once it has all the records it needs, so
+// elements past the query's LIMIT are never cloned or converted.
 //
-// The original implementation built the whole slice up front and returned
-// (nil, err) if any element could not be turned into a record, emitting no
-// records for the input row. That all-or-nothing behavior is preserved here by
-// validating every element against a single throwaway record (O(1) memory)
-// before yielding any: an element that cannot be replaced surfaces the error
-// with no records emitted, exactly as before, while a fully valid array streams
-// one record at a time.
+// An element that cannot be turned into a record (for example a scalar inside
+// an array of objects) yields the error when it is reached. The records for the
+// elements before it have already been yielded by then; the query still fails
+// with that error, as it did when the whole slice was built up front, but an
+// error past the LIMIT is no longer reached at all.
 func yieldFromArray(input Record, v []any, yield func(*Record, error) bool) {
-	if len(v) == 0 {
-		return
-	}
-	probe := input.Clone(nil)
-	for _, val := range v {
-		if err := probe.Replace(val); err != nil {
-			yield(nil, err)
-			return
-		}
-	}
 	for _, val := range v {
 		tmpRec := input.Clone(nil)
 		if err := tmpRec.Replace(val); err != nil {
