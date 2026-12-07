@@ -273,6 +273,22 @@ func TestServerConditionValuesNotSpoofable(t *testing.T) {
 		}
 	})
 
+	t.Run("query cannot override PutObject lock mode header", func(t *testing.T) {
+		r := newReq(t, "/bucket/object?X-Amz-Object-Lock-Mode=COMPLIANCE", map[string]string{xhttp.AmzObjectLockMode: "GOVERNANCE"})
+		condValues := getConditionValues(r, "", cred)
+		f, err := condition.NewStringEqualsFunc("", condition.S3ObjectLockMode.ToKey(), "COMPLIANCE")
+		if evalCondition(t, f, err, condValues) {
+			t.Fatalf("a GOVERNANCE PutObject resolved as COMPLIANCE from the query: %v", condValues)
+		}
+	})
+
+	t.Run("query cannot supply PutObject lock mode", func(t *testing.T) {
+		r := newReq(t, "/bucket/object?X-Amz-Object-Lock-Mode=COMPLIANCE", nil)
+		f, err := condition.NewStringEqualsFunc("", condition.S3ObjectLockMode.ToKey(), "COMPLIANCE")
+		if evalCondition(t, f, err, getConditionValues(r, "", cred)) {
+			t.Fatal("the query supplied an object lock mode that the object lock code never stores")
+		}
+	})
 }
 
 // TestServerConditionValuesLegitimate checks that legitimate requests still

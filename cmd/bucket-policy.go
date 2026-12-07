@@ -339,14 +339,17 @@ func getConditionValues(r *http.Request, lc string, cred auth.Credentials) map[s
 	cloneURLValues := make(url.Values, len(r.Form))
 	maps.Copy(cloneURLValues, r.Form)
 
+	// The object lock condition values come from the X-Amz-Object-Lock-*
+	// headers only, because those headers are the only place the object lock
+	// code reads the mode, retain-until date and legal hold from (see
+	// checkPutObjectLockAllowed). Taking them from the query string as well
+	// would let a request show the policy one mode while the object is stored
+	// with another, or with none.
 	for _, objLock := range []string{
 		xhttp.AmzObjectLockMode,
 		xhttp.AmzObjectLockLegalHold,
 		xhttp.AmzObjectLockRetainUntilDate,
 	} {
-		if values, ok := cloneURLValues[objLock]; ok {
-			args[strings.TrimPrefix(objLock, "X-Amz-")] = values
-		}
 		cloneURLValues.Del(objLock)
 	}
 
