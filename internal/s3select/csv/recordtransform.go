@@ -29,38 +29,52 @@ type recordTransform struct {
 	recordDelimiter []byte
 	oneByte         []byte
 	useOneByte      bool
+	// oneByteErr is the error, if any, that the reader returned together
+	// with the held-back oneByte. It is returned once that byte is handed out.
+	oneByteErr error
 }
 
 func (rr *recordTransform) Read(p []byte) (n int, err error) {
 	if rr.useOneByte {
 		p[0] = rr.oneByte[0]
 		rr.useOneByte = false
-		n, err = rr.reader.Read(p[1:])
-		n++
+		if rr.oneByteErr != nil {
+			// The reader already reported the end of the data (or a
+			// failure) when the byte was read: do not read past it.
+			n, err = 1, rr.oneByteErr
+			rr.oneByteErr = nil
+		} else {
+			n, err = rr.reader.Read(p[1:])
+			n++
+		}
 	} else {
 		n, err = rr.reader.Read(p)
 	}
 
-	if err != nil {
-		return n, err
-	}
+	// io.Reader may return n > 0 bytes together with an error (io.EOF in
+	// particular). Those bytes are still data, so convert them before
+	// handing the error back; returning early here left the last chunk of
+	// the input with its original delimiters.
 
-	// Do nothing if record-delimiter is already newline.
-	if string(rr.recordDelimiter) == "\n" {
-		return n, nil
+	// Do nothing if there is nothing to convert or the record-delimiter is
+	// already newline.
+	if n <= 0 || string(rr.recordDelimiter) == "\n" {
+		return n, err
 	}
 
 	// Change record delimiters to newline.
 	if len(rr.recordDelimiter) == 1 {
-		for idx := 0; idx < len(p); {
-			i := bytes.Index(p[idx:], rr.recordDelimiter)
+		// Scan only the bytes actually read (p[:n]): the rest of p is not
+		// part of this read and must be left as it is.
+		for idx := 0; idx < n; {
+			i := bytes.Index(p[idx:n], rr.recordDelimiter)
 			if i < 0 {
 				break
 			}
 			idx += i
 			p[idx] = '\n'
 		}
-		return n, nil
+		return n, err
 	}
 
 	// 2 characters...
@@ -79,19 +93,26 @@ func (rr *recordTransform) Read(p []byte) (n int, err error) {
 		n--
 	}
 
-	if n == 0 || p[n-1] != rr.recordDelimiter[0] {
-		return n, nil
+	// A read that ended with an error has no next byte to look ahead to.
+	if err != nil || n == 0 || p[n-1] != rr.recordDelimiter[0] {
+		return n, err
 	}
 
-	if _, err = rr.reader.Read(rr.oneByte); err != nil {
+	// The read ended on the first delimiter byte: look at the next byte to see
+	// whether it completes the delimiter. As above, a byte returned together
+	// with an error is still data.
+	nb, err := rr.reader.Read(rr.oneByte)
+	if nb == 0 {
 		return n, err
 	}
 
 	if rr.oneByte[0] == rr.recordDelimiter[1] {
 		p[n-1] = '\n'
-		return n, nil
+		return n, err
 	}
 
+	// Keep the byte, and any error that came with it, for the next Read.
 	rr.useOneByte = true
+	rr.oneByteErr = err
 	return n, nil
 }
