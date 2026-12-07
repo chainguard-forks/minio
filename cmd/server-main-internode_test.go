@@ -142,3 +142,29 @@ func TestCheckInternodePlaintextSkipsLocalEndpoints(t *testing.T) {
 		t.Fatal("strict check accepted a plaintext endpoint on another host")
 	}
 }
+
+// TestAppendInternodePlaintextWarning asserts that the startup warning reaches
+// the warnings that serverMain prints, after the ones already collected, and
+// that the strict refusal comes back as an error.
+func TestAppendInternodePlaintextWarning(t *testing.T) {
+	plaintext := internodeTestPools(t, "http://192.0.2.10:9000/d1")
+
+	t.Setenv(internode.EnvInternodeAllowPlaintext, "")
+	got, err := appendInternodePlaintextWarning([]string{"earlier"}, plaintext)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(got) != 2 || got[0] != "earlier" || !strings.Contains(got[1], "1 internode peer(s) on other hosts use plaintext http://") {
+		t.Fatalf("warnings = %q, want the earlier one followed by the plaintext warning", got)
+	}
+
+	got, err = appendInternodePlaintextWarning([]string{"earlier"}, internodeTestPools(t, "https://192.0.2.10:9000/d1"))
+	if err != nil || len(got) != 1 {
+		t.Fatalf("TLS endpoints: warnings = %q, err = %v; want no new warning", got, err)
+	}
+
+	t.Setenv(internode.EnvInternodeAllowPlaintext, "off")
+	if _, err := appendInternodePlaintextWarning(nil, plaintext); err == nil || !strings.Contains(err.Error(), internode.AllowPlaintextHint()) {
+		t.Fatalf("strict: error = %v, want the refusal with the shared hint", err)
+	}
+}

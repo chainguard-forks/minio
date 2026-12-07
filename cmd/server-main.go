@@ -799,6 +799,20 @@ func checkInternodePlaintext(endpoints EndpointServerPools) (warning string, err
 		len(offHosts), internode.EnvInternodeAllowPlaintext), nil
 }
 
+// appendInternodePlaintextWarning runs checkInternodePlaintext for the startup
+// of a distributed server and appends its warning, if any, to the startup
+// warnings that serverMain prints.
+func appendInternodePlaintextWarning(warnings []string, endpoints EndpointServerPools) ([]string, error) {
+	warning, err := checkInternodePlaintext(endpoints)
+	if err != nil {
+		return warnings, err
+	}
+	if warning != "" {
+		warnings = append(warnings, color.YellowBold("%s", warning))
+	}
+	return warnings, nil
+}
+
 // serverMain handler called for 'minio server' command.
 func serverMain(ctx *cli.Context) {
 	r := rand.New(rand.NewSource(time.Now().UnixNano()))
@@ -904,12 +918,9 @@ func serverMain(ctx *cli.Context) {
 		// Check every internode peer that is not on this host and would receive
 		// the cluster auth token over a plaintext (non-TLS) connection (see
 		// internal/internode and checkInternodePlaintext).
-		warning, err := checkInternodePlaintext(globalEndpoints)
-		if err != nil {
+		var err error
+		if warnings, err = appendInternodePlaintextWarning(warnings, globalEndpoints); err != nil {
 			logger.Fatal(err, "Unable to start the server")
-		}
-		if warning != "" {
-			warnings = append(warnings, color.YellowBold("%s", warning))
 		}
 	}
 
