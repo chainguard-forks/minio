@@ -115,3 +115,30 @@ func TestCheckInternodePlaintext(t *testing.T) {
 		})
 	}
 }
+
+// TestCheckInternodePlaintextSkipsLocalEndpoints asserts that the strict
+// policy does not resolve this server's own endpoints again. .invalid names
+// never resolve (RFC 6761), like a StatefulSet pod name not yet in DNS: a
+// fresh lookup would count this host as another one and stop the server. An
+// endpoint of another server process on this host (same name, other port) is
+// skipped too.
+func TestCheckInternodePlaintextSkipsLocalEndpoints(t *testing.T) {
+	t.Setenv(internode.EnvInternodeAllowPlaintext, "off")
+	pools := internodeTestPools(t,
+		"http://minio-0.minio.invalid:9000/d1",
+		"http://minio-0.minio.invalid:9000/d2",
+		"http://minio-0.minio.invalid:9001/d1", // another process on this host
+	)
+	pools[0].Endpoints[0].IsLocal = true
+	pools[0].Endpoints[1].IsLocal = true
+	if _, err := checkInternodePlaintext(pools); err != nil {
+		t.Fatalf("strict check refused this server's own endpoints: %v", err)
+	}
+
+	// Another host is still checked, and refused when it cannot be shown to
+	// be on this host.
+	pools = append(pools, internodeTestPools(t, "http://minio-1.minio.invalid:9000/d1")...)
+	if _, err := checkInternodePlaintext(pools); err == nil {
+		t.Fatal("strict check accepted a plaintext endpoint on another host")
+	}
+}

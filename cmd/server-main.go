@@ -743,7 +743,6 @@ func initializeLogRotate(ctx *cli.Context) (io.WriteCloser, error) {
 	return output, nil
 }
 
-// serverMain handler called for 'minio server' command.
 // checkInternodePlaintext checks the internode endpoints of a distributed
 // setup against the internode plaintext policy (see internal/internode).
 //
@@ -753,12 +752,30 @@ func initializeLogRotate(ctx *cli.Context) (io.WriteCloser, error) {
 // of starting a cluster that cannot form. By default plaintext stays allowed,
 // so existing http:// clusters keep working, and it returns a warning naming
 // how many hosts would receive the token unencrypted (empty if none).
+//
+// Endpoints of this server (IsLocal), and other endpoints with the same host
+// name (another server process on this host), are skipped without resolving
+// the name again: IsLocal was already worked out when the endpoints were
+// set up, and a fresh lookup that fails (a pod name not yet in DNS, say)
+// would otherwise count this host as another one and stop the server. The
+// transports still check every connection at dial time (see internal/internode).
 func checkInternodePlaintext(endpoints EndpointServerPools) (warning string, err error) {
 	allow, parseErr := internode.AllowPlaintextSetting()
+	localHosts := map[string]struct{}{}
+	for _, pool := range endpoints {
+		for _, endpoint := range pool.Endpoints {
+			if endpoint.Type() == URLEndpointType && endpoint.IsLocal {
+				localHosts[strings.ToLower(endpoint.Hostname())] = struct{}{}
+			}
+		}
+	}
 	offHosts := map[string]struct{}{}
 	for _, pool := range endpoints {
 		for _, endpoint := range pool.Endpoints {
 			if endpoint.Type() != URLEndpointType {
+				continue
+			}
+			if _, ok := localHosts[strings.ToLower(endpoint.Hostname())]; ok {
 				continue
 			}
 			if internode.RefusePlaintextTokenURL(endpoint.String()) {
@@ -767,8 +784,8 @@ func checkInternodePlaintext(endpoints EndpointServerPools) (warning string, err
 					reason = fmt.Sprintf("which the strict policy forbids (%s=%q is not a recognized value, so the strict policy applies)",
 						internode.EnvInternodeAllowPlaintext, env.Get(internode.EnvInternodeAllowPlaintext, ""))
 				}
-				return "", fmt.Errorf("internode endpoint %q would transmit the cluster auth token over a plaintext (non-TLS) connection, %s; use https:// endpoints, or unset %s to allow plaintext internode on a trusted network",
-					endpoint.String(), reason, internode.EnvInternodeAllowPlaintext)
+				return "", fmt.Errorf("internode endpoint %q would transmit the cluster auth token over a plaintext (non-TLS) connection, %s; use https:// endpoints, or %s",
+					endpoint.String(), reason, internode.AllowPlaintextHint())
 			}
 			if allow && internode.PlaintextOffHost(endpoint.String()) {
 				offHosts[endpoint.Host] = struct{}{}
@@ -782,6 +799,7 @@ func checkInternodePlaintext(endpoints EndpointServerPools) (warning string, err
 		len(offHosts), internode.EnvInternodeAllowPlaintext), nil
 }
 
+// serverMain handler called for 'minio server' command.
 func serverMain(ctx *cli.Context) {
 	r := rand.New(rand.NewSource(time.Now().UnixNano()))
 
