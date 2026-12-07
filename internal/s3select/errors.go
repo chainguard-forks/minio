@@ -145,3 +145,14 @@ func errTruncatedInput(err error) *s3Error {
 		cause:      err,
 	}
 }
+
+// errOverMaxRecordSize is the error Evaluate reports when an output record
+// exceeds maxRecordSize.
+func errOverMaxRecordSize(err error) *s3Error {
+	return &s3Error{
+		code:       "OverMaxRecordSize",
+		message:    "The length of a record in the input or result is greater than maxCharsPerRecord of 1 MB.",
+		statusCode: 400,
+		cause:      err,
+	}
+}

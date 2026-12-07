@@ -514,7 +514,12 @@ func (s3Select *S3Select) marshal(buf *bytes.Buffer, record sql.Record) error {
 }
 
 // Evaluate - filters and sends records read from opened reader as per select statement to http response writer.
-func (s3Select *S3Select) Evaluate(w http.ResponseWriter) {
+//
+// A failure during evaluation is reported to the client as an error event in
+// the response stream, and Evaluate also returns it, so that a caller with no
+// client to report to (a background restore) can log it. A failure to write
+// to w is not returned. Evaluate returns nil when the query completes.
+func (s3Select *S3Select) Evaluate(w http.ResponseWriter) error {
 	getProgressFunc := s3Select.getProgress
 	if !s3Select.Progress.Enabled {
 		getProgressFunc = nil
@@ -530,6 +535,9 @@ func (s3Select *S3Select) Evaluate(w http.ResponseWriter) {
 		outputQueue = make([]sql.Record, 0, 100)
 	}
 	var err error
+	// reportedErr is an error that has already been sent to the client as an
+	// error event (unlike err, which is sent at the end), kept to be returned.
+	var reportedErr error
 	sendRecord := func() bool {
 		buf := bufPool.Get()
 		buf.Reset()
@@ -544,7 +552,9 @@ func (s3Select *S3Select) Evaluate(w http.ResponseWriter) {
 				return false
 			}
 			if buf.Len()-before > maxRecordSize {
-				writer.FinishWithError("OverMaxRecordSize", "The length of a record in the input or result is greater than maxCharsPerRecord of 1 MB.")
+				overMax := errOverMaxRecordSize(nil)
+				writer.FinishWithError(overMax.ErrorCode(), overMax.ErrorMessage())
+				reportedErr = overMax
 				bufPool.Put(buf)
 				return false
 			}
@@ -642,7 +652,7 @@ OuterLoop:
 						// FIXME: log this error.
 						err = nil
 					}
-					return
+					return reportedErr
 				}
 
 				if len(outputQueue) < cap(outputQueue) {
@@ -658,7 +668,9 @@ OuterLoop:
 
 	if err != nil {
 		_ = writer.FinishWithError("InternalError", err.Error())
+		return err
 	}
+	return reportedErr
 }
 
 // Close - closes opened S3 object.
