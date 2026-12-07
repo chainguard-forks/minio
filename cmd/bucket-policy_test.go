@@ -21,8 +21,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/chainguard-forks/minio/internal/auth"
+	objectlock "github.com/chainguard-forks/minio/internal/bucket/object/lock"
+	xhttp "github.com/chainguard-forks/minio/internal/http"
+	"github.com/minio/pkg/v3/policy/condition"
 )
 
 // resolveConditionValue mirrors how the policy condition engine looks up a
@@ -171,5 +175,151 @@ func TestGetConditionValuesReservesAbsentClaims(t *testing.T) {
 				t.Fatalf("condition %q resolved to %v; a request-supplied value must not fill a claim key", tt.conditionK, got)
 			}
 		})
+	}
+}
+
+// evalCondition runs a single policy condition function through the real
+// condition engine against the given condition values.
+func evalCondition(t *testing.T, f condition.Function, err error, values map[string][]string) bool {
+	t.Helper()
+	if err != nil {
+		t.Fatalf("building condition: %v", err)
+	}
+	return condition.NewFunctions(f).Evaluate(values)
+}
+
+// TestServerConditionValuesNotSpoofable asserts that a request header or query
+// parameter cannot supply or shadow condition values the server derives
+// itself: access key expiry (DurationSeconds), the PutObjectRetention object
+// lock values, the object lock values of PutObject and the tag keys.
+func TestServerConditionValuesNotSpoofable(t *testing.T) {
+	cred := auth.Credentials{AccessKey: "ak"}
+	newReq := func(t *testing.T, target string, headers map[string]string) *http.Request {
+		t.Helper()
+		r := httptest.NewRequest(http.MethodPut, target, nil)
+		if err := r.ParseForm(); err != nil {
+			t.Fatalf("ParseForm: %v", err)
+		}
+		for k, v := range headers {
+			r.Header.Set(k, v)
+		}
+		return r
+	}
+
+	t.Run("header cannot shadow access key expiry", func(t *testing.T) {
+		r := newReq(t, "/", map[string]string{"DurationSeconds": "60"})
+		condValues := getConditionValues(r, "", cred)
+		exp := time.Now().Add(365 * 24 * time.Hour)
+		if err := addExpirationToCondValues(&exp, condValues); err != nil {
+			t.Fatal(err)
+		}
+		f, err := condition.NewNumericLessThanEqualsFunc(condition.SVCDurationSeconds.ToKey(), 3600)
+		if evalCondition(t, f, err, condValues) {
+			t.Fatalf("a one year expiry passed a 3600s cap: %v", condValues)
+		}
+	})
+
+	t.Run("header cannot supply access key expiry", func(t *testing.T) {
+		r := newReq(t, "/", map[string]string{"DurationSeconds": "60"})
+		condValues := getConditionValues(r, "", cred)
+		if err := addExpirationToCondValues(nil, condValues); err != nil {
+			t.Fatal(err)
+		}
+		f, err := condition.NewNumericLessThanEqualsFunc(condition.SVCDurationSeconds.ToKey(), 3600)
+		if evalCondition(t, f, err, condValues) {
+			t.Fatalf("a non-expiring access key passed a 3600s cap: %v", condValues)
+		}
+	})
+
+	t.Run("x-amz header cannot shadow PutObjectRetention mode", func(t *testing.T) {
+		r := newReq(t, "/bucket/object?retention", map[string]string{xhttp.AmzObjectLockMode: "COMPLIANCE"})
+		condValues := retentionConditionValues(r, cred, 30, time.Now().Add(30*24*time.Hour), objectlock.RetGovernance)
+		f, err := condition.NewStringEqualsFunc("", condition.S3ObjectLockMode.ToKey(), "COMPLIANCE")
+		if evalCondition(t, f, err, condValues) {
+			t.Fatalf("a GOVERNANCE retention resolved as COMPLIANCE: %v", condValues)
+		}
+	})
+
+	t.Run("header cannot shadow PutObjectRetention remaining days", func(t *testing.T) {
+		r := newReq(t, "/bucket/object?retention", map[string]string{"Object-Lock-Remaining-Retention-Days": "1"})
+		condValues := retentionConditionValues(r, cred, 365, time.Now().Add(365*24*time.Hour), objectlock.RetCompliance)
+		f, err := condition.NewNumericGreaterThanFunc(condition.S3ObjectLockRemainingRetentionDays.ToKey(), 30)
+		if !evalCondition(t, f, err, condValues) {
+			t.Fatalf("a 365 day retention escaped a deny on more than 30 days: %v", condValues)
+		}
+	})
+
+	t.Run("bare header cannot supply PutObject lock mode", func(t *testing.T) {
+		r := newReq(t, "/bucket/object", map[string]string{"Object-Lock-Mode": "COMPLIANCE"})
+		f, err := condition.NewStringEqualsFunc("", condition.S3ObjectLockMode.ToKey(), "COMPLIANCE")
+		if evalCondition(t, f, err, getConditionValues(r, "", cred)) {
+			t.Fatal("a bare Object-Lock-Mode header supplied the object lock mode")
+		}
+	})
+
+	t.Run("header cannot supply object tag conditions", func(t *testing.T) {
+		r := newReq(t, "/bucket/object", map[string]string{
+			"ExistingObjectTag/team": "admin",
+			"RequestObjectTagKeys":   "team",
+		})
+		condValues := getConditionValues(r, "", cred)
+		f, err := condition.NewStringEqualsFunc("", condition.NewKey(condition.ExistingObjectTag, "team"), "admin")
+		if evalCondition(t, f, err, condValues) {
+			t.Fatalf("a header supplied ExistingObjectTag/team: %v", condValues)
+		}
+		f, err = condition.NewStringEqualsFunc("", condition.RequestObjectTagKeys.ToKey(), "team")
+		if evalCondition(t, f, err, condValues) {
+			t.Fatalf("a header supplied RequestObjectTagKeys: %v", condValues)
+		}
+	})
+
+}
+
+// TestServerConditionValuesLegitimate checks that legitimate requests still
+// produce the condition values policies expect.
+func TestServerConditionValuesLegitimate(t *testing.T) {
+	cred := auth.Credentials{AccessKey: "ak"}
+	r := httptest.NewRequest(http.MethodPut, "/bucket/object", nil)
+	if err := r.ParseForm(); err != nil {
+		t.Fatalf("ParseForm: %v", err)
+	}
+	r.Header.Set(xhttp.AmzObjectLockMode, "GOVERNANCE")
+	r.Header.Set(xhttp.AmzObjectTagging, "team=storage")
+	condValues := getConditionValues(r, "", cred)
+
+	f, err := condition.NewStringEqualsFunc("", condition.S3ObjectLockMode.ToKey(), "GOVERNANCE")
+	if !evalCondition(t, f, err, condValues) {
+		t.Fatalf("object lock mode header not reflected: %v", condValues)
+	}
+	f, err = condition.NewStringEqualsFunc("", condition.NewKey(condition.ExistingObjectTag, "team"), "storage")
+	if !evalCondition(t, f, err, condValues) {
+		t.Fatalf("X-Amz-Tagging not reflected in ExistingObjectTag: %v", condValues)
+	}
+	f, err = condition.NewStringEqualsFunc("", condition.RequestObjectTagKeys.ToKey(), "team")
+	if !evalCondition(t, f, err, condValues) {
+		t.Fatalf("X-Amz-Tagging not reflected in RequestObjectTagKeys: %v", condValues)
+	}
+
+	exp := time.Now().Add(30 * time.Minute)
+	if err := addExpirationToCondValues(&exp, condValues); err != nil {
+		t.Fatal(err)
+	}
+	f, err = condition.NewNumericLessThanEqualsFunc(condition.SVCDurationSeconds.ToKey(), 3600)
+	if !evalCondition(t, f, err, condValues) {
+		t.Fatalf("a 30 minute expiry failed a 3600s cap: %v", condValues)
+	}
+
+	rr := httptest.NewRequest(http.MethodPut, "/bucket/object?retention", nil)
+	if err := rr.ParseForm(); err != nil {
+		t.Fatalf("ParseForm: %v", err)
+	}
+	ret := retentionConditionValues(rr, cred, 10, time.Now().Add(10*24*time.Hour), objectlock.RetCompliance)
+	f, err = condition.NewStringEqualsFunc("", condition.S3ObjectLockMode.ToKey(), "COMPLIANCE")
+	if !evalCondition(t, f, err, ret) {
+		t.Fatalf("retention mode not reflected: %v", ret)
+	}
+	f, err = condition.NewNumericLessThanEqualsFunc(condition.S3ObjectLockRemainingRetentionDays.ToKey(), 30)
+	if !evalCondition(t, f, err, ret) {
+		t.Fatalf("retention days not reflected: %v", ret)
 	}
 }

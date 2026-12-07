@@ -99,6 +99,56 @@ var reservedConditionKeys = map[string]struct{}{
 	"locationconstraint": {},
 	"signatureage":       {},
 	"groups":             {},
+
+	// Keys the server fills in from parsed request data, either here (the
+	// object lock and tagging keys, from the X-Amz-Object-Lock-* and
+	// X-Amz-Tagging headers) or in the caller after this function returns
+	// (DurationSeconds for access key expiry, object-lock-* for
+	// PutObjectRetention). A request header or query parameter with the bare
+	// key name must not stand in for those values.
+	"durationseconds":                      {},
+	"object-lock-mode":                     {},
+	"object-lock-legal-hold":               {},
+	"object-lock-retain-until-date":        {},
+	"object-lock-remaining-retention-days": {},
+	"requestobjecttagkeys":                 {},
+}
+
+// reservedConditionKeyPrefixes are lower-cased prefixes of condition keys the
+// server derives from the X-Amz-Tagging header (ExistingObjectTag/<tag>,
+// RequestObjectTag/<tag>). Request keys with these prefixes are never merged.
+var reservedConditionKeyPrefixes = []string{
+	"existingobjecttag/",
+	"requestobjecttag/",
+}
+
+// isReservedConditionKey reports whether a request header or query parameter
+// named key must be kept out of the condition values.
+func isReservedConditionKey(key string) bool {
+	lk := strings.ToLower(key)
+	if _, reserved := reservedConditionKeys[lk]; reserved {
+		return true
+	}
+	for _, prefix := range reservedConditionKeyPrefixes {
+		if strings.HasPrefix(lk, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// setServerConditionValue sets a condition value that the server computed
+// after getConditionValues returned. Condition lookup tries the canonical
+// header form of a key before the exact key, so every case variant of key is
+// removed first: otherwise a request-derived entry under another casing could
+// shadow the value the server set.
+func setServerConditionValue(condValues map[string][]string, key string, values []string) {
+	for k := range condValues {
+		if strings.EqualFold(k, key) {
+			delete(condValues, k)
+		}
+	}
+	condValues[key] = values
 }
 
 // reservedClaimKeys are the condition key names (prefix stripped, lower-cased)
@@ -273,11 +323,10 @@ func getConditionValues(r *http.Request, lc string, cred auth.Credentials) map[s
 		// Never let attacker-controlled headers override trusted condition
 		// context: the reserved identity/request keys (SourceIp, userid,
 		// authType, ...) or any claim-derived key.
-		lk := strings.ToLower(key)
-		if _, reserved := reservedConditionKeys[lk]; reserved {
+		if isReservedConditionKey(key) {
 			continue
 		}
-		if _, claim := claimKeys[lk]; claim {
+		if _, claim := claimKeys[strings.ToLower(key)]; claim {
 			continue
 		}
 		if existingValues, found := args[key]; found {
@@ -305,11 +354,10 @@ func getConditionValues(r *http.Request, lc string, cred auth.Credentials) map[s
 		// Never let attacker-controlled query parameters override trusted
 		// condition context: the reserved identity/request keys (SourceIp,
 		// userid, authType, ...) or any claim-derived key.
-		lk := strings.ToLower(key)
-		if _, reserved := reservedConditionKeys[lk]; reserved {
+		if isReservedConditionKey(key) {
 			continue
 		}
-		if _, claim := claimKeys[lk]; claim {
+		if _, claim := claimKeys[strings.ToLower(key)]; claim {
 			continue
 		}
 		if existingValues, found := args[key]; found {

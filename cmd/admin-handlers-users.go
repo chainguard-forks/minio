@@ -2886,7 +2886,7 @@ func addExpirationToCondValues(exp *time.Time, condValues map[string][]string) e
 	if dur <= 0 {
 		return errors.New("unsupported expiration time")
 	}
-	condValues["DurationSeconds"] = []string{strconv.FormatInt(int64(dur.Seconds()), 10)}
+	setServerConditionValue(condValues, "DurationSeconds", []string{strconv.FormatInt(int64(dur.Seconds()), 10)})
 	return nil
 }
 
