@@ -18,11 +18,15 @@
 package internode
 
 import (
+	"context"
 	"fmt"
+	"io"
 	"net"
 	"net/url"
 	"os"
+	"strings"
 	"testing"
+	"time"
 )
 
 // setLocalHostStubs makes host locality deterministic for the tests: this
@@ -202,11 +206,31 @@ func TestAllowPlaintextSettingReportsParseError(t *testing.T) {
 	}
 }
 
-// TestRefusePlaintextTokenVia covers a request that the transport routes
-// through a proxy: a plaintext request to a same-host peer is forwarded by the
-// proxy in cleartext, so under the strict policy the proxy must be on this
-// host too. A TLS target is tunneled and does not depend on the proxy.
-func TestRefusePlaintextTokenVia(t *testing.T) {
+// fakeConn is a net.Conn that reports a chosen remote address and records
+// whether anything was written on it.
+type fakeConn struct {
+	net.Conn // nil: only the methods below are used
+	remote   net.Addr
+	written  int
+	closed   bool
+}
+
+func (c *fakeConn) RemoteAddr() net.Addr             { return c.remote }
+func (c *fakeConn) Write(b []byte) (int, error)      { c.written += len(b); return len(b), nil }
+func (c *fakeConn) Close() error                     { c.closed = true; return nil }
+func (c *fakeConn) SetDeadline(time.Time) error      { return nil }
+func (c *fakeConn) SetReadDeadline(time.Time) error  { return nil }
+func (c *fakeConn) SetWriteDeadline(time.Time) error { return nil }
+func (c *fakeConn) LocalAddr() net.Addr              { return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)} }
+func (c *fakeConn) Read([]byte) (int, error)         { return 0, io.EOF }
+
+// TestGuardPlaintextDial checks that under the strict policy the guard decides
+// on the address the connection actually reached, not on the peer's name: a
+// name the policy would accept ("localhost") is refused when the dialer (for
+// example through its own DNS cache) connects off-host, and a name that does
+// not resolve here is accepted when the dialer connects on-host. By default,
+// and for TLS, the dialer is returned unwrapped.
+func TestGuardPlaintextDial(t *testing.T) {
 	setLocalHostStubs(t)
 	mustParse := func(s string) *url.URL {
 		u, err := url.Parse(s)
@@ -216,30 +240,68 @@ func TestRefusePlaintextTokenVia(t *testing.T) {
 		return u
 	}
 	tests := []struct {
-		name    string
-		target  string
-		proxy   string // empty: direct
-		mode    string
-		refused bool
+		name        string
+		mode        string
+		remote      string
+		reached     net.Addr
+		wantGuarded bool
+		wantRefused bool
 	}{
-		{name: "strict local target direct", target: "http://myhost.local:9000", mode: "off", refused: false},
-		{name: "strict local target via remote proxy", target: "http://myhost.local:9000", proxy: "http://192.168.1.9:3128", mode: "off", refused: true},
-		{name: "strict local target via remote tls proxy", target: "http://myhost.local:9000", proxy: "https://192.168.1.9:3128", mode: "off", refused: true},
-		{name: "strict local target via local proxy", target: "http://myhost.local:9000", proxy: "http://127.0.0.1:3128", mode: "off", refused: false},
-		{name: "strict tls target via remote proxy", target: "https://192.168.1.5:9000", proxy: "http://192.168.1.9:3128", mode: "off", refused: false},
-		{name: "strict remote target direct", target: "http://192.168.1.5:9000", mode: "off", refused: true},
-		{name: "default local target via remote proxy", target: "http://myhost.local:9000", proxy: "http://192.168.1.9:3128", mode: "on", refused: false},
+		{name: "strict localhost name, off-host connection", mode: "off", remote: "http://localhost:9000", reached: &net.TCPAddr{IP: net.ParseIP("192.0.2.10"), Port: 9000}, wantGuarded: true, wantRefused: true},
+		{name: "strict unresolvable name, loopback connection", mode: "off", remote: "http://minio-0.invalid:9000", reached: &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 9000}, wantGuarded: true},
+		{name: "strict own interface address", mode: "off", remote: "ws://myhost.local:9000", reached: &net.TCPAddr{IP: net.ParseIP("10.42.0.1"), Port: 9000}, wantGuarded: true},
+		{name: "strict non-IP remote address fails closed", mode: "off", remote: "http://localhost:9000", reached: nil, wantGuarded: true, wantRefused: true},
+		{name: "strict tls is not guarded", mode: "off", remote: "https://192.0.2.10:9000", reached: &net.TCPAddr{IP: net.ParseIP("192.0.2.10"), Port: 9000}},
+		{name: "default is not guarded", mode: "", remote: "http://192.0.2.10:9000", reached: &net.TCPAddr{IP: net.ParseIP("192.0.2.10"), Port: 9000}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Setenv(EnvInternodeAllowPlaintext, tt.mode)
-			var proxy *url.URL
-			if tt.proxy != "" {
-				proxy = mustParse(tt.proxy)
+			conn := &fakeConn{remote: tt.reached}
+			base := func(ctx context.Context, network, address string) (net.Conn, error) { return conn, nil }
+			dial, guarded, err := GuardPlaintextDial(mustParse(tt.remote), base)
+			if err != nil {
+				t.Fatalf("GuardPlaintextDial() error = %v", err)
 			}
-			if got := RefusePlaintextTokenVia(mustParse(tt.target), proxy); got != tt.refused {
-				t.Fatalf("RefusePlaintextTokenVia(%q, %q) = %v, want %v", tt.target, tt.proxy, got, tt.refused)
+			if guarded != tt.wantGuarded {
+				t.Fatalf("guarded = %v, want %v", guarded, tt.wantGuarded)
+			}
+			got, err := dial(context.Background(), "tcp", "ignored:9000")
+			if tt.wantRefused {
+				if err == nil || !strings.Contains(err.Error(), "refusing to send the internode auth token") {
+					t.Fatalf("dial error = %v, want the plaintext refusal", err)
+				}
+				if !conn.closed || got != nil {
+					t.Fatal("a refused connection must be closed and not returned")
+				}
+				return
+			}
+			if err != nil || got != conn {
+				t.Fatalf("dial = %v, %v; want the connection", got, err)
 			}
 		})
+	}
+}
+
+// TestGuardPlaintextDialFailsClosed asserts that a nil URL and an unknown
+// scheme are refused whatever the setting.
+func TestGuardPlaintextDialFailsClosed(t *testing.T) {
+	t.Setenv(EnvInternodeAllowPlaintext, "")
+	if _, _, err := GuardPlaintextDial(nil, nil); err == nil {
+		t.Fatal("nil URL must fail closed")
+	}
+	if _, _, err := GuardPlaintextDial(&url.URL{Scheme: "ftp", Host: "x"}, nil); err == nil {
+		t.Fatal("unknown scheme must fail closed")
+	}
+}
+
+// TestRefusalMessagesAgree asserts that the runtime refusal gives the same
+// advice as the startup check (AllowPlaintextHint).
+func TestRefusalMessagesAgree(t *testing.T) {
+	if msg := PlaintextRefusedError("http://x:9000").Error(); !strings.Contains(msg, AllowPlaintextHint()) {
+		t.Fatalf("refusal %q does not contain the shared hint %q", msg, AllowPlaintextHint())
+	}
+	if !strings.Contains(AllowPlaintextHint(), "unset "+EnvInternodeAllowPlaintext+" or set it to on") {
+		t.Fatalf("hint = %q", AllowPlaintextHint())
 	}
 }

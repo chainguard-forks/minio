@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"io"
 	"math/rand"
+	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
@@ -102,14 +103,16 @@ type Client struct {
 	auth       func() string
 
 	// authTokenRefused is set at construction when the strict internode policy
-	// (MINIO_INTERNODE_ALLOW_PLAINTEXT=off) forbids sending the bearer token on
-	// the route this client uses: a plaintext connection to a peer that is not
-	// on this host, or a plaintext request forwarded by a proxy that is not on
-	// this host. The scheme, host and transport are fixed for the client's
-	// lifetime, so the decision (which may resolve the host) is made once here
-	// rather than on every request. Redirects are checked as they happen (see
-	// NewClient).
+	// (MINIO_INTERNODE_ALLOW_PLAINTEXT=off) can never allow the bearer token
+	// on this client's URL, because its scheme is not one the policy knows.
+	// It does not depend on name resolution, so it is safe to keep.
 	authTokenRefused error
+
+	// checkTokenPerRequest is set under the strict policy for a plaintext URL
+	// when the transport's dialer cannot be wrapped (it is not an
+	// *http.Transport). Every request then decides from the URL, resolving the
+	// host each time, so a failed lookup refuses only that request.
+	checkTokenPerRequest bool
 
 	sync.RWMutex // mutex for lastErr
 	lastErr      error
@@ -204,10 +207,13 @@ func (c *Client) newRequest(ctx context.Context, method string, u url.URL, body 
 		// Under the strict policy, never transmit the internode bearer token
 		// over a plaintext connection that leaves this host: it authenticates
 		// privileged cluster APIs and would be captured/replayed by an on-path
-		// attacker. The decision is computed once at construction
-		// (authTokenRefused).
+		// attacker. Normally the transport's dialer enforces this on the
+		// address it connects to (see applyStrictPlaintextPolicy).
 		if c.authTokenRefused != nil {
 			return nil, c.authTokenRefused
+		}
+		if c.checkTokenPerRequest && internode.RefusePlaintextToken(&u) {
+			return nil, internode.PlaintextRefusedError(u.String())
 		}
 		req.Header.Set("Authorization", "Bearer "+c.auth())
 	}
@@ -440,21 +446,8 @@ func NewClient(uu *url.URL, tr http.RoundTripper, auth func() string) *Client {
 		clnt.lastErrTime = time.Now()
 	}
 
-	if auth != nil {
-		// Decide once whether the internode auth token may cross the route
-		// this client dials: the peer itself, or the proxy the transport
-		// sends the request through.
-		clnt.authTokenRefused = clnt.refuseTokenRoute(u)
-
-		// net/http re-sends the Authorization header when a redirect stays on
-		// the same host, including an https -> http downgrade, so check every
-		// redirect target against the same policy before following it.
-		clnt.httpClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 10 {
-				return errors.New("stopped after 10 redirects")
-			}
-			return clnt.refuseTokenRoute(req.URL)
-		}
+	if auth != nil && err == nil && !internode.AllowPlaintext() {
+		clnt.applyStrictPlaintextPolicy(tr)
 	}
 
 	if clnt.HealthCheckFn != nil {
@@ -464,40 +457,69 @@ func NewClient(uu *url.URL, tr http.RoundTripper, auth func() string) *Client {
 	return clnt
 }
 
-// refuseTokenRoute returns an error when the internode policy forbids sending
-// the bearer token to target over the route the transport would use for it,
-// taking the transport's proxy (for example HTTP_PROXY from the environment)
-// into account. It returns nil when the token may be sent.
-func (c *Client) refuseTokenRoute(target *url.URL) error {
-	if target == nil {
-		return internode.PlaintextRefusedError("")
-	}
-	var proxy *url.URL
-	switch tr := c.httpClient.Transport.(type) {
-	case *http.Transport:
-		if tr.Proxy != nil {
-			p, err := tr.Proxy(&http.Request{Method: http.MethodPost, URL: target, Header: http.Header{}})
-			if err != nil {
-				// The route cannot be worked out: fail closed.
-				return fmt.Errorf("%w (unable to determine the proxy: %v)", internode.PlaintextRefusedError(target.String()), err)
+// applyStrictPlaintextPolicy enforces the strict internode plaintext policy
+// (MINIO_INTERNODE_ALLOW_PLAINTEXT=off) on this client. The default policy
+// never calls it, so by default the client behaves exactly as before.
+//
+// For a plaintext (http://) URL the client gets its own copy of the transport
+// whose dialer checks the address each new connection reaches (see
+// internode.GuardPlaintextDial) before the request, token included, is written
+// on it. That covers the peer, a proxy the transport routes through (the
+// proxy is then the dialled address, and the host that would see the token in
+// cleartext) and any redirect, and needs no name resolution of its own, so a
+// transient DNS failure fails only the connection attempt it happened on.
+//
+// For an https:// URL the transport needs no guard, since every connection is
+// TLS, but net/http re-sends Authorization on a same-host redirect, https to
+// http included, so a redirect to anything but https is refused.
+func (c *Client) applyStrictPlaintextPolicy(tr http.RoundTripper) {
+	switch strings.ToLower(c.url.Scheme) {
+	case "https":
+		c.httpClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("stopped after 10 redirects")
 			}
-			proxy = p
+			if !strings.EqualFold(req.URL.Scheme, "https") {
+				return internode.PlaintextRefusedError(req.URL.String())
+			}
+			return nil
 		}
-	case nil:
-		// http.DefaultTransport, which uses the environment proxy.
-		p, err := http.ProxyFromEnvironment(&http.Request{Method: http.MethodPost, URL: target, Header: http.Header{}})
-		if err != nil {
-			return fmt.Errorf("%w (unable to determine the proxy: %v)", internode.PlaintextRefusedError(target.String()), err)
-		}
-		proxy = p
+		return
+	case "http":
 	default:
-		// Another RoundTripper: its routing cannot be inspected, so treat it
-		// as a direct connection. Internode clients always use *http.Transport.
+		c.authTokenRefused = internode.PlaintextRefusedError(c.url.String())
+		return
 	}
-	if internode.RefusePlaintextTokenVia(target, proxy) {
-		return internode.PlaintextRefusedError(target.String())
+
+	var base *http.Transport
+	switch t := tr.(type) {
+	case *http.Transport:
+		base = t
+	case nil:
+		base, _ = http.DefaultTransport.(*http.Transport)
 	}
-	return nil
+	if base == nil {
+		// Another RoundTripper: its dialer cannot be wrapped, so decide per
+		// request from the URL instead. Internode clients always use
+		// *http.Transport.
+		c.checkTokenPerRequest = true
+		return
+	}
+	guarded := base.Clone()
+	baseDial := guarded.DialContext
+	if baseDial == nil && guarded.Dial != nil {
+		legacy := guarded.Dial
+		baseDial = func(_ context.Context, network, addr string) (net.Conn, error) {
+			return legacy(network, addr)
+		}
+	}
+	dial, _, err := internode.GuardPlaintextDial(c.url, baseDial)
+	if err != nil {
+		c.authTokenRefused = err
+		return
+	}
+	guarded.DialContext = dial
+	c.httpClient.Transport = guarded
 }
 
 // IsOnline returns whether the client is likely to be online.

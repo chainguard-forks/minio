@@ -24,6 +24,7 @@
 package internode
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"net/url"
@@ -60,8 +61,10 @@ const EnvInternodeAllowPlaintext = "MINIO_INTERNODE_ALLOW_PLAINTEXT"
 //     and never leaves the machine, so there is no on-path position from which
 //     to capture it.
 //
-// RefusePlaintextToken looks only at the peer's URL. A client that may route
-// the request through a proxy must use RefusePlaintextTokenVia instead.
+// RefusePlaintextToken decides from the peer's URL, resolving its name under
+// the strict policy. The transports use GuardPlaintextDial instead, which
+// checks the address actually dialled; RefusePlaintextToken serves the startup
+// check and transports whose dialer cannot be wrapped.
 //
 // A nil URL, and any unknown or missing scheme, fails closed (refused).
 func RefusePlaintextToken(u *url.URL) bool {
@@ -87,38 +90,97 @@ func RefusePlaintextToken(u *url.URL) bool {
 	}
 }
 
-// RefusePlaintextTokenVia is RefusePlaintextToken for a request to target that
-// the transport sends through proxy (nil means a direct connection, as
-// returned by http.Transport.Proxy).
+// DialFunc is the signature of net.Dialer.DialContext, which both internode
+// transports use to open their TCP connections.
+type DialFunc = func(ctx context.Context, network, address string) (net.Conn, error)
+
+// GuardPlaintextDial returns the dialer an internode transport must use for a
+// connection that will carry the bearer token to u, and whether it wrapped
+// dial with the strict-policy check.
 //
-// For an https/wss target the proxy only tunnels the TLS connection (HTTP
-// CONNECT), so the token stays encrypted end to end and the proxy does not
-// matter. For a plaintext target the proxy receives the request, token
-// included, and forwards it to the peer in cleartext, so under the strict
-// policy the proxy must also be on this host. Without this check a peer that
-// is exempt because it is on this host could still have its token carried
-// off-host by an environment proxy (HTTP_PROXY).
-func RefusePlaintextTokenVia(target, proxy *url.URL) bool {
-	if RefusePlaintextToken(target) {
-		return true
+//   - For a secure scheme (https/wss), and for a plaintext scheme (http/ws)
+//     under the default policy, it returns dial unchanged, so the default mode
+//     costs nothing extra per dial.
+//   - For a plaintext scheme under the strict policy
+//     (EnvInternodeAllowPlaintext=off) it returns a dialer that checks the
+//     address each new connection actually reached, before the caller writes
+//     anything on it. A connection whose remote address is not loopback or one
+//     of this host's own addresses is closed and refused. Checking the
+//     connected address, rather than resolving the peer's name separately,
+//     means the decision always applies to the address that was dialled, even
+//     when the dialer resolves names through its own cache, and a name that
+//     does not resolve simply fails to connect. When the transport routes the
+//     request through a proxy, the dialled address is the proxy, which is the
+//     host that would receive the token in cleartext.
+//   - A nil URL, and any unknown or missing scheme, fails closed with an error.
+//
+// A nil dial means a plain net.Dialer when a guard is needed.
+func GuardPlaintextDial(u *url.URL, dial DialFunc) (DialFunc, bool, error) {
+	if u == nil {
+		return nil, false, PlaintextRefusedError("")
 	}
-	if proxy == nil {
-		return false
-	}
-	switch strings.ToLower(target.Scheme) {
+	switch strings.ToLower(u.Scheme) {
 	case "https", "wss":
-		return false
+		return dial, false, nil
+	case "http", "ws":
+		if allowPlaintext() {
+			return dial, false, nil
+		}
+	default:
+		return nil, false, PlaintextRefusedError(u.String())
 	}
-	if allowPlaintext() {
-		return false
+	if dial == nil {
+		var d net.Dialer
+		dial = d.DialContext
 	}
-	return !isLocalHost(proxy.Hostname())
+	remote := u.String()
+	return func(ctx context.Context, network, address string) (net.Conn, error) {
+		conn, err := dial(ctx, network, address)
+		if err != nil {
+			return nil, err
+		}
+		if err := checkLocalAddr(conn.RemoteAddr()); err != nil {
+			conn.Close()
+			return nil, fmt.Errorf("%w (%v)", PlaintextRefusedError(remote), err)
+		}
+		return conn, nil
+	}, true, nil
+}
+
+// checkLocalAddr returns nil when addr, the remote address of a connection,
+// is loopback or one of this host's own interface addresses, and an error
+// saying where the connection goes otherwise. An address that is not an IP
+// fails closed.
+func checkLocalAddr(addr net.Addr) error {
+	var ip net.IP
+	switch a := addr.(type) {
+	case *net.TCPAddr:
+		ip = a.IP
+	case nil:
+	default:
+		if host, _, err := net.SplitHostPort(a.String()); err == nil {
+			ip = net.ParseIP(host)
+		}
+	}
+	if ip == nil {
+		return fmt.Errorf("the connection's remote address %v is not an IP address on this host", addr)
+	}
+	if !isLocalIP(ip) {
+		return fmt.Errorf("the connection reached %s, which is not on this host", ip)
+	}
+	return nil
 }
 
 // PlaintextRefusedError builds the error both internode transports return when
-// RefusePlaintextToken refuses an endpoint, so the guidance lives in one place.
+// the policy refuses an endpoint, so the guidance lives in one place.
 func PlaintextRefusedError(remote string) error {
-	return fmt.Errorf("refusing to send the internode auth token to %q over a plaintext (non-TLS) connection: use a TLS (https://) endpoint, a loopback peer, or set %s=on to allow plaintext internode on a trusted network", remote, EnvInternodeAllowPlaintext)
+	return fmt.Errorf("refusing to send the internode auth token to %q over a plaintext (non-TLS) connection: use a TLS (https://) endpoint or a peer on this host, or %s", remote, AllowPlaintextHint())
+}
+
+// AllowPlaintextHint is the advice, shared by the runtime refusal and the
+// startup check, on how to allow plaintext internode connections again.
+func AllowPlaintextHint() string {
+	return fmt.Sprintf("unset %s or set it to on to allow plaintext internode on a trusted network", EnvInternodeAllowPlaintext)
 }
 
 // PlaintextOffHost reports whether remote is a plaintext (http/ws) endpoint
@@ -202,17 +264,22 @@ func isLocalHost(host string) bool {
 	if len(ips) == 0 {
 		return false
 	}
-	local := localInterfaceIPs()
 	for _, ip := range ips {
-		if ip.IsLoopback() {
-			continue
+		if !isLocalIP(ip) {
+			return false
 		}
-		if _, ok := local[ip.String()]; ok {
-			continue
-		}
-		return false
 	}
 	return true
+}
+
+// isLocalIP reports whether ip is loopback or one of this host's own
+// interface addresses.
+func isLocalIP(ip net.IP) bool {
+	if ip.IsLoopback() {
+		return true
+	}
+	_, ok := localInterfaceIPs()[ip.String()]
+	return ok
 }
 
 // AllowPlaintextSetting reports whether plaintext (non-TLS) internode
@@ -234,6 +301,12 @@ func AllowPlaintextSetting() (bool, error) {
 		return false, err
 	}
 	return allow, nil
+}
+
+// AllowPlaintext is AllowPlaintextSetting without the parse error: false means
+// the strict policy applies.
+func AllowPlaintext() bool {
+	return allowPlaintext()
 }
 
 // allowPlaintext is AllowPlaintextSetting without the parse error.

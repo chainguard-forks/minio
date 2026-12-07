@@ -26,6 +26,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -206,15 +207,25 @@ type ConnDialer func(ctx context.Context, address string) (net.Conn, error)
 // ConnectWSWithRoutePath is like ConnectWS but with a custom grid route path.
 func ConnectWSWithRoutePath(dial ContextDialer, auth AuthFn, tls *tls.Config, routePath string) func(ctx context.Context, remote string) (net.Conn, error) {
 	return func(ctx context.Context, remote string) (net.Conn, error) {
-		// Refuse to transmit the internode bearer token over a plaintext
-		// (non-TLS) WebSocket connection to a routable peer. An http:// remote
-		// is downgraded to ws://, which would carry the "Authorization: Bearer
-		// <token>" header in cleartext where an on-path attacker on the
-		// internode network can capture and replay it against privileged
-		// cluster APIs. Reject up front, before the token is generated, so it
-		// never reaches the wire.
-		if internode.RefusePlaintextTokenURL(remote) {
+		// The internode bearer token must not cross a plaintext (non-TLS)
+		// WebSocket connection to a peer on another host under the strict
+		// policy: an http:// remote is downgraded to ws://, which carries the
+		// "Authorization: Bearer <token>" header in cleartext, where an
+		// on-path attacker can capture and replay it against privileged
+		// cluster APIs. GuardPlaintextDial checks the address each connection
+		// reaches before the handshake (and so the token) is written on it.
+		// By default it returns the dialer unchanged.
+		u, err := url.Parse(remote)
+		if err != nil {
 			return nil, internode.PlaintextRefusedError(remote)
+		}
+		var netDial internode.DialFunc
+		if dial != nil {
+			netDial = dial
+		}
+		netDial, _, err = internode.GuardPlaintextDial(u, netDial)
+		if err != nil {
+			return nil, err
 		}
 		toDial := strings.Replace(remote, "http://", "ws://", 1)
 		toDial = strings.Replace(toDial, "https://", "wss://", 1)
@@ -224,8 +235,8 @@ func ConnectWSWithRoutePath(dial ContextDialer, auth AuthFn, tls *tls.Config, ro
 		dialer.ReadBufferSize = readBufferSize
 		dialer.WriteBufferSize = writeBufferSize
 		dialer.Timeout = defaultDialTimeout
-		if dial != nil {
-			dialer.NetDial = dial
+		if netDial != nil {
+			dialer.NetDial = netDial
 		}
 		header := make(http.Header, 2)
 		header.Set("Authorization", "Bearer "+auth())
