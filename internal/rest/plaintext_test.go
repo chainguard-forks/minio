@@ -108,7 +108,7 @@ type remoteConn struct {
 func (c remoteConn) RemoteAddr() net.Addr { return c.remote }
 
 // testTransport returns an *http.Transport whose dialer records every address
-// it is asked to dial. Loopback addresses are dialled for real; any other
+// it is asked to dial. Loopback addresses are dialed for real; any other
 // address is connected to the sink, reported as the address asked for. route,
 // if set, picks the address actually connected to, as a dialer with its own
 // DNS cache might; it may also fail the dial.
@@ -256,11 +256,11 @@ func TestDefaultProxyErrorKeepsItsMessage(t *testing.T) {
 	}
 }
 
-// TestStrictChecksDialledAddress asserts that the strict policy judges the
+// TestStrictChecksDialedAddress asserts that the strict policy judges the
 // address the connection reached, not the peer's name: a peer named
 // "localhost" that the dialer (with its own DNS cache, say) connects to
 // off-host is refused before the token is written.
-func TestStrictChecksDialledAddress(t *testing.T) {
+func TestStrictChecksDialedAddress(t *testing.T) {
 	t.Setenv(internode.EnvInternodeAllowPlaintext, "off")
 	s := newSink(t)
 	tr, _ := testTransport(t, s, nil, func(string) (string, error) { return "192.0.2.10:9000", nil })

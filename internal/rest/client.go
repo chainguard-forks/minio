@@ -465,7 +465,7 @@ func NewClient(uu *url.URL, tr http.RoundTripper, auth func() string) *Client {
 // whose dialer checks the address each new connection reaches (see
 // internode.GuardPlaintextDial) before the request, token included, is written
 // on it. That covers the peer, a proxy the transport routes through (the
-// proxy is then the dialled address, and the host that would see the token in
+// proxy is then the dialed address, and the host that would see the token in
 // cleartext) and any redirect, and needs no name resolution of its own, so a
 // transient DNS failure fails only the connection attempt it happened on.
 //

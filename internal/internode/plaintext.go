@@ -63,7 +63,7 @@ const EnvInternodeAllowPlaintext = "MINIO_INTERNODE_ALLOW_PLAINTEXT"
 //
 // RefusePlaintextToken decides from the peer's URL, resolving its name under
 // the strict policy. The transports use GuardPlaintextDial instead, which
-// checks the address actually dialled; RefusePlaintextToken serves the startup
+// checks the address actually dialed; RefusePlaintextToken serves the startup
 // check and transports whose dialer cannot be wrapped.
 //
 // A nil URL, and any unknown or missing scheme, fails closed (refused).
@@ -107,10 +107,10 @@ type DialFunc = func(ctx context.Context, network, address string) (net.Conn, er
 //     anything on it. A connection whose remote address is not loopback or one
 //     of this host's own addresses is closed and refused. Checking the
 //     connected address, rather than resolving the peer's name separately,
-//     means the decision always applies to the address that was dialled, even
+//     means the decision always applies to the address that was dialed, even
 //     when the dialer resolves names through its own cache, and a name that
 //     does not resolve simply fails to connect. When the transport routes the
-//     request through a proxy, the dialled address is the proxy, which is the
+//     request through a proxy, the dialed address is the proxy, which is the
 //     host that would receive the token in cleartext.
 //   - A nil URL, and any unknown or missing scheme, fails closed with an error.
 //
