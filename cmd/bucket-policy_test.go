@@ -417,3 +417,54 @@ func TestGetConditionValuesReservesRequestContextKeys(t *testing.T) {
 		}
 	}
 }
+
+// TestObjectLockConditionsUseFirstHeaderValue asserts that when an object
+// lock header is repeated, the policy sees only the first value, which is the
+// one the object lock code parses and stores.
+func TestObjectLockConditionsUseFirstHeaderValue(t *testing.T) {
+	cred := auth.Credentials{AccessKey: "ak"}
+	retainUntil := time.Now().Add(24 * time.Hour).UTC().Format(time.RFC3339)
+	later := time.Now().Add(365 * 24 * time.Hour).UTC().Format(time.RFC3339)
+	tests := []struct {
+		header string
+		key    string
+		values []string
+	}{
+		{header: xhttp.AmzObjectLockMode, key: "Object-Lock-Mode", values: []string{"GOVERNANCE", "COMPLIANCE"}},
+		{header: xhttp.AmzObjectLockRetainUntilDate, key: "Object-Lock-Retain-Until-Date", values: []string{retainUntil, later}},
+		{header: xhttp.AmzObjectLockLegalHold, key: "Object-Lock-Legal-Hold", values: []string{"OFF", "ON"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.header, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodPut, "/bucket/object", nil)
+			if err := r.ParseForm(); err != nil {
+				t.Fatalf("ParseForm: %v", err)
+			}
+			for _, v := range tt.values {
+				r.Header.Add(tt.header, v)
+			}
+			got := resolveConditionValue(getConditionValues(r, "", cred), tt.key)
+			if len(got) != 1 || got[0] != r.Header.Get(tt.header) {
+				t.Fatalf("condition %q resolved to %v, want only the first header value %q", tt.key, got, r.Header.Get(tt.header))
+			}
+		})
+	}
+
+	// The same check through the condition engine, against the mode the
+	// object lock code would store for the request.
+	r := httptest.NewRequest(http.MethodPut, "/bucket/object", nil)
+	if err := r.ParseForm(); err != nil {
+		t.Fatalf("ParseForm: %v", err)
+	}
+	r.Header.Add(xhttp.AmzObjectLockMode, "GOVERNANCE")
+	r.Header.Add(xhttp.AmzObjectLockMode, "COMPLIANCE")
+	r.Header.Set(xhttp.AmzObjectLockRetainUntilDate, retainUntil)
+	stored, _, err := objectlock.ParseObjectLockRetentionHeaders(r.Header)
+	if err != nil {
+		t.Fatalf("ParseObjectLockRetentionHeaders: %v", err)
+	}
+	f, err := condition.NewStringEqualsFunc("", condition.S3ObjectLockMode.ToKey(), "COMPLIANCE")
+	if matched := evalCondition(t, f, err, getConditionValues(r, "", cred)); matched != (stored == objectlock.RetCompliance) {
+		t.Fatalf("policy matched COMPLIANCE = %v, but the stored mode is %v", matched, stored)
+	}
+}

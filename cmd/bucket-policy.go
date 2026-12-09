@@ -260,8 +260,12 @@ func getConditionValues(r *http.Request, lc string, cred auth.Credentials) map[s
 		xhttp.AmzObjectLockLegalHold,
 		xhttp.AmzObjectLockRetainUntilDate,
 	} {
-		if values, ok := cloneHeader[objLock]; ok {
-			args[strings.TrimPrefix(objLock, "X-Amz-")] = values
+		// The object lock code reads only the first value of each of these
+		// headers (h.Get in internal/bucket/object/lock), so the policy is
+		// given that value alone. Passing every value of a repeated header
+		// would let a condition match a value that is never stored.
+		if values, ok := cloneHeader[objLock]; ok && len(values) > 0 {
+			args[strings.TrimPrefix(objLock, "X-Amz-")] = []string{values[0]}
 		}
 		cloneHeader.Del(objLock)
 	}
