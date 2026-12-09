@@ -464,10 +464,12 @@ func NewClient(uu *url.URL, tr http.RoundTripper, auth func() string) *Client {
 // For a plaintext (http://) URL the client gets its own copy of the transport
 // whose dialer checks the address each new connection reaches (see
 // internode.GuardPlaintextDial) before the request, token included, is written
-// on it. That covers the peer, a proxy the transport routes through (the
-// proxy is then the dialed address, and the host that would see the token in
-// cleartext) and any redirect, and needs no name resolution of its own, so a
-// transient DNS failure fails only the connection attempt it happened on.
+// on it. That covers the peer and any redirect, and needs no name resolution
+// of its own, so a transient DNS failure fails only the connection attempt it
+// happened on. A request that the transport would send through a proxy is
+// refused outright: the dialed address is then the proxy's, so a proxy on
+// this host would pass the check and forward the token in cleartext to a
+// peer that may be on another host.
 //
 // For an https:// URL the transport needs no guard, since every connection is
 // TLS, but net/http re-sends Authorization on a same-host redirect, https to
@@ -519,6 +521,16 @@ func (c *Client) applyStrictPlaintextPolicy(tr http.RoundTripper) {
 		return
 	}
 	guarded.DialContext = dial
+	if proxy := guarded.Proxy; proxy != nil {
+		guarded.Proxy = func(req *http.Request) (*url.URL, error) {
+			p, err := proxy(req)
+			if err != nil || p == nil {
+				return p, err
+			}
+			return nil, fmt.Errorf("%w (the request would go through the proxy %s, which this client cannot check)",
+				internode.PlaintextRefusedError(req.URL.String()), p.Redacted())
+		}
+	}
 	c.httpClient.Transport = guarded
 }
 

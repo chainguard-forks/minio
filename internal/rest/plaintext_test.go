@@ -335,6 +335,27 @@ func TestStrictRefusesPlaintextViaOffHostProxy(t *testing.T) {
 	wantNothingSent(t, s)
 }
 
+// TestStrictRefusesPlaintextViaLocalProxy asserts that under the strict
+// policy a client for an http:// peer does not send the request through a
+// proxy, even one on this host: the dial check would see the proxy's local
+// address, and the proxy would forward the token in cleartext to a peer that
+// may be on another host. The default policy still uses the proxy.
+func TestStrictRefusesPlaintextViaLocalProxy(t *testing.T) {
+	t.Setenv(internode.EnvInternodeAllowPlaintext, "off")
+	proxy := newSink(t) // listens on 127.0.0.1, so the dial check passes it
+	viaProxy, _ := testTransport(t, newSink(t), http.ProxyURL(mustURL(t, "http://"+proxy.ln.Addr().String())), nil)
+	wantRefusal(t, call(t, NewClient(mustURL(t, offHostPeer), viaProxy, testAuth)))
+	wantNothingSent(t, proxy)
+
+	t.Setenv(internode.EnvInternodeAllowPlaintext, "")
+	proxy = newSink(t)
+	viaProxy, _ = testTransport(t, newSink(t), http.ProxyURL(mustURL(t, "http://"+proxy.ln.Addr().String())), nil)
+	call(t, NewClient(mustURL(t, offHostPeer), viaProxy, testAuth))
+	if got := proxy.received(); !strings.Contains(got, "Bearer test-token") {
+		t.Fatalf("default policy: the proxy was sent %q, want the request with the token", got)
+	}
+}
+
 // TestStrictRefusesRedirectToOffHostPlaintext asserts that under the strict
 // policy the client does not send the token on after a redirect from a
 // permitted peer to an off-host http:// location.

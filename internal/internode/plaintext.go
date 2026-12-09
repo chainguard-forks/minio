@@ -110,8 +110,9 @@ type DialFunc = func(ctx context.Context, network, address string) (net.Conn, er
 //     means the decision always applies to the address that was dialed, even
 //     when the dialer resolves names through its own cache, and a name that
 //     does not resolve simply fails to connect. When the transport routes the
-//     request through a proxy, the dialed address is the proxy, which is the
-//     host that would receive the token in cleartext.
+//     request through a proxy, the dialed address is the proxy's, which says
+//     nothing about where the proxy forwards the token, so a transport must
+//     refuse proxies itself (the REST client does).
 //   - A nil URL, and any unknown or missing scheme, fails closed with an error.
 //
 // A nil dial means a plain net.Dialer when a guard is needed.
