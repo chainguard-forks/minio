@@ -259,3 +259,40 @@ func TestRecordTransformLookAheadKeepsError(t *testing.T) {
 	}
 	t.Fatal("Read never returned the error")
 }
+
+// TestRecordTransformEmptyBufferKeepsLookAhead calls Read with an empty buffer
+// while a look-ahead byte (and the io.EOF that came with it) is held back.
+// io.Reader allows an empty p, so Read must return 0, nil without writing p[0],
+// and the held-back byte and error must still come out on the next Read.
+func TestRecordTransformEmptyBufferKeepsLookAhead(t *testing.T) {
+	rr := &recordTransform{
+		reader:          &scriptedReader{chunks: []chunk{{"a\r", nil}, {"b", io.EOF}}},
+		recordDelimiter: []byte("\r\n"),
+		oneByte:         []byte{0},
+	}
+	p := make([]byte, 64)
+	n, err := rr.Read(p)
+	if err != nil || string(p[:n]) != "a\r" {
+		t.Fatalf("first Read = %q, %v; want %q, nil", p[:n], err, "a\r")
+	}
+	if !rr.useOneByte {
+		t.Fatal("first Read did not hold back a look-ahead byte; the test setup is wrong")
+	}
+
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				t.Fatalf("Read panicked on an empty buffer: %v", r)
+			}
+		}()
+		n, err = rr.Read(p[:0])
+	}()
+	if n != 0 || err != nil {
+		t.Fatalf("Read on an empty buffer = %d, %v; want 0, nil", n, err)
+	}
+
+	n, err = rr.Read(p)
+	if string(p[:n]) != "b" || err != io.EOF {
+		t.Fatalf("Read after the empty buffer = %q, %v; want %q, %v", p[:n], err, "b", io.EOF)
+	}
+}

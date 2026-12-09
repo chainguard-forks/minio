@@ -35,6 +35,12 @@ type recordTransform struct {
 }
 
 func (rr *recordTransform) Read(p []byte) (n int, err error) {
+	// io.Reader allows an empty p. There is no room for a held-back byte, so
+	// return at once and keep that byte, and any error that came with it,
+	// for the next Read.
+	if len(p) == 0 {
+		return 0, nil
+	}
 	if rr.useOneByte {
 		p[0] = rr.oneByte[0]
 		rr.useOneByte = false
