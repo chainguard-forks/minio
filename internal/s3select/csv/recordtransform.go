@@ -57,7 +57,8 @@ func (rr *recordTransform) Read(p []byte) (n int, err error) {
 	// the input with its original delimiters.
 
 	// Do nothing if there is nothing to convert or the record-delimiter is
-	// already newline.
+	// already newline. This is the only guard for an empty read: the
+	// two-byte path below reads p[n-1] and relies on n being at least 1.
 	if n <= 0 || string(rr.recordDelimiter) == "\n" {
 		return n, err
 	}
@@ -94,7 +95,10 @@ func (rr *recordTransform) Read(p []byte) (n int, err error) {
 	}
 
 	// A read that ended with an error has no next byte to look ahead to.
-	if err != nil || n == 0 || p[n-1] != rr.recordDelimiter[0] {
+	// n is at least 1 here: the early return above handles an empty read,
+	// and each delimiter removed above drops two bytes for one newline, so
+	// the loop cannot bring n down to zero.
+	if err != nil || p[n-1] != rr.recordDelimiter[0] {
 		return n, err
 	}
 

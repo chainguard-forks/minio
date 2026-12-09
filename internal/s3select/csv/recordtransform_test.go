@@ -89,7 +89,9 @@ func TestRecordTransformTwoByteDelimiterStaleBuffer(t *testing.T) {
 
 // TestRecordTransformTwoByteDelimiterEmptyRead covers a Read that returns no
 // bytes and no error, which io.Reader allows. There is no last byte to inspect,
-// so the transform must return n == 0 rather than index p[-1].
+// so the transform must return n == 0 rather than index p[-1]. The early
+// "n <= 0" return in Read is what handles this: without it, the two-byte
+// look-ahead check reads p[n-1] and panics.
 func TestRecordTransformTwoByteDelimiterEmptyRead(t *testing.T) {
 	rr := &recordTransform{
 		reader:          &shortReader{r: bytes.NewReader([]byte("x")), max: 0},
