@@ -20,6 +20,9 @@ package cmd
 import (
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -337,5 +340,80 @@ func TestServerConditionValuesLegitimate(t *testing.T) {
 	f, err = condition.NewNumericLessThanEqualsFunc(condition.S3ObjectLockRemainingRetentionDays.ToKey(), 30)
 	if !evalCondition(t, f, err, ret) {
 		t.Fatalf("retention days not reflected: %v", ret)
+	}
+}
+
+// TestGetConditionValuesReservesRequestContextKeys asserts that a request
+// header or query parameter named after a condition key the server derives
+// from the request context (source IP, transport, identity, auth type and so
+// on) cannot add a value to that key or shadow the server's value. Each key
+// is checked under the casing getConditionValues stores it with and in lower
+// case, as a header and as a query parameter.
+func TestGetConditionValuesReservesRequestContextKeys(t *testing.T) {
+	const spoofed = "spoofed-value"
+	cred := auth.Credentials{AccessKey: "ak"}
+	const lc = "us-east-1"
+	keys := []string{
+		"CurrentTime",
+		"EpochTime",
+		"SecureTransport",
+		"SourceIp",
+		"UserAgent",
+		"Referer",
+		"principaltype",
+		"userid",
+		"username",
+		"versionid",
+		"signatureversion",
+		"authType",
+		"LocationConstraint",
+		"signatureAge",
+	}
+
+	newReq := func(t *testing.T, target string) *http.Request {
+		t.Helper()
+		r := httptest.NewRequest(http.MethodGet, target, nil)
+		if err := r.ParseForm(); err != nil {
+			t.Fatalf("ParseForm: %v", err)
+		}
+		r.Header.Set("User-Agent", "test-agent")
+		r.Header.Set("Referer", "https://referer.example")
+		return r
+	}
+
+	// The values the server derives for a request that carries none of the
+	// keys under test.
+	baseline := getConditionValues(newReq(t, "/bucket/object"), lc, cred)
+
+	for _, key := range keys {
+		names := []string{key}
+		if lk := strings.ToLower(key); lk != key {
+			names = append(names, lk)
+		}
+		for _, name := range names {
+			for _, via := range []string{"header", "query"} {
+				if via == "header" && http.CanonicalHeaderKey(name) == "Referer" {
+					// The Referer header is where the server takes the
+					// Referer value from, so it is not a spoof.
+					continue
+				}
+				t.Run(via+" "+name, func(t *testing.T) {
+					target := "/bucket/object"
+					if via == "query" {
+						target += "?" + url.Values{name: {spoofed}}.Encode()
+					}
+					r := newReq(t, target)
+					if via == "header" {
+						r.Header.Set(name, spoofed)
+					}
+					args := getConditionValues(r, lc, cred)
+					got := resolveConditionValue(args, key)
+					want := resolveConditionValue(baseline, key)
+					if slices.Contains(got, spoofed) || len(got) != len(want) {
+						t.Fatalf("condition %q resolved to %v, want the server's value %v", key, got, want)
+					}
+				})
+			}
+		}
 	}
 }
