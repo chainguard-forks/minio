@@ -305,3 +305,54 @@ func TestRefusalMessagesAgree(t *testing.T) {
 		t.Fatalf("hint = %q", AllowPlaintextHint())
 	}
 }
+
+// TestLocalAddressesFollowInterfaceChanges asserts that the set of this
+// host's addresses is read again once localAddrsTTL has passed, so an address
+// that has moved off this host (a pod's address reassigned, say) stops
+// counting as local, and a new one starts to.
+func TestLocalAddressesFollowInterfaceChanges(t *testing.T) {
+	origAddrs, origNow := interfaceAddrs, now
+	t.Cleanup(func() {
+		interfaceAddrs, now = origAddrs, origNow
+		localAddrs.Lock()
+		localAddrs.ips = nil
+		localAddrs.Unlock()
+	})
+	localAddrs.Lock()
+	localAddrs.ips = nil
+	localAddrs.Unlock()
+
+	current := "10.42.0.1"
+	reads := 0
+	interfaceAddrs = func() ([]net.Addr, error) {
+		reads++
+		return []net.Addr{&net.IPNet{IP: net.ParseIP(current), Mask: net.CIDRMask(24, 32)}}, nil
+	}
+	clock := time.Unix(1_800_000_000, 0)
+	now = func() time.Time { return clock }
+
+	first := &net.TCPAddr{IP: net.ParseIP("10.42.0.1"), Port: 9000}
+	second := &net.TCPAddr{IP: net.ParseIP("10.42.0.2"), Port: 9000}
+	if err := checkLocalAddr(first); err != nil {
+		t.Fatalf("before the change: %v", err)
+	}
+
+	// The address moves. Within the cache interval the last read is reused.
+	current = "10.42.0.2"
+	clock = clock.Add(localAddrsTTL / 2)
+	if err := checkLocalAddr(first); err != nil {
+		t.Fatalf("within the cache interval: %v", err)
+	}
+	if reads != 1 {
+		t.Fatalf("read the interface addresses %d times within the cache interval, want 1", reads)
+	}
+
+	// Once the interval has passed the addresses are read again.
+	clock = clock.Add(localAddrsTTL)
+	if err := checkLocalAddr(first); err == nil {
+		t.Fatal("an address that has left this host still counts as local")
+	}
+	if err := checkLocalAddr(second); err != nil {
+		t.Fatalf("the host's new address: %v", err)
+	}
+}

@@ -30,6 +30,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/chainguard-forks/minio/internal/config"
 	"github.com/minio/pkg/v3/env"
@@ -215,30 +216,58 @@ func RefusePlaintextTokenURL(remote string) bool {
 // tests can stub name resolution.
 var lookupHostIPs = net.LookupIP
 
-// localInterfaceIPs returns the set of IP addresses assigned to this host's
-// network interfaces, computed once. Traffic addressed to any of these IPs is
-// routed locally and never leaves the machine. It is a package variable so
-// tests can stub the local address set.
-var localInterfaceIPs = sync.OnceValue(func() map[string]struct{} {
+// localAddrsTTL is how long a read of this host's interface addresses is
+// reused. The addresses can change while the server runs (a pod's address
+// reassigned, say), so they are read again once this has passed; the short
+// cache only bounds the cost when many connections are opened at once, such
+// as when a peer comes back and every client reconnects.
+const localAddrsTTL = 2 * time.Second
+
+// interfaceAddrs and now are package variables so tests can stub the address
+// source and the clock.
+var (
+	interfaceAddrs = net.InterfaceAddrs
+	now            = time.Now
+)
+
+// localAddrs caches the last read of this host's interface addresses.
+var localAddrs struct {
+	sync.Mutex
+	ips  map[string]struct{}
+	read time.Time
+}
+
+// localInterfaceIPs returns the set of IP addresses currently assigned to
+// this host's network interfaces, read at most localAddrsTTL ago. Traffic
+// addressed to any of these IPs is routed locally and never leaves the
+// machine. If the addresses cannot be read the set is empty, so only loopback
+// counts as local (fails closed). It is a package variable so tests can stub
+// the local address set.
+var localInterfaceIPs = func() map[string]struct{} {
+	localAddrs.Lock()
+	defer localAddrs.Unlock()
+	t := now()
+	if age := t.Sub(localAddrs.read); localAddrs.ips != nil && age >= 0 && age < localAddrsTTL {
+		return localAddrs.ips
+	}
 	ips := map[string]struct{}{}
-	addrs, err := net.InterfaceAddrs()
-	if err != nil {
-		return ips
-	}
-	for _, a := range addrs {
-		var ip net.IP
-		switch v := a.(type) {
-		case *net.IPNet:
-			ip = v.IP
-		case *net.IPAddr:
-			ip = v.IP
-		}
-		if ip != nil {
-			ips[ip.String()] = struct{}{}
+	if addrs, err := interfaceAddrs(); err == nil {
+		for _, a := range addrs {
+			var ip net.IP
+			switch v := a.(type) {
+			case *net.IPNet:
+				ip = v.IP
+			case *net.IPAddr:
+				ip = v.IP
+			}
+			if ip != nil {
+				ips[ip.String()] = struct{}{}
+			}
 		}
 	}
+	localAddrs.ips, localAddrs.read = ips, t
 	return ips
-})
+}
 
 // isLocalHost reports whether host refers to this machine: "localhost", a
 // loopback address, or a name/IP whose resolved addresses are all loopback or
