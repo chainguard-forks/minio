@@ -268,29 +268,43 @@ func TestStrictChecksDialedAddress(t *testing.T) {
 	wantNothingSent(t, s)
 }
 
-// TestStrictRetriesAfterFailedLookup asserts that a failed name lookup fails
-// only the request it happened on. The client used to decide once, at
-// construction, and a lookup that failed then refused a same-host peer for the
-// client's lifetime.
+// TestStrictRetriesAfterFailedLookup asserts that the strict policy decides
+// on each connection, not once per client. The client used to decide once, at
+// construction, so a lookup that failed then (a pod name not yet in DNS)
+// refused a same-host peer for the client's lifetime.
+//
+// The same client makes three calls. The first fails to resolve. The second
+// reaches another host and must be refused by the guard, which shows the
+// guard is in force on this client (without it, the call would merely fail
+// against the sink and the test would prove nothing). The third reaches this
+// host and must succeed, which a decision cached at construction would refuse.
 func TestStrictRetriesAfterFailedLookup(t *testing.T) {
 	t.Setenv(internode.EnvInternodeAllowPlaintext, "off")
 	srv, gotAuth := tokenServer(t, nil)
 	var attempts atomic.Int32
 	route := func(addr string) (string, error) {
-		if attempts.Add(1) == 1 {
+		switch attempts.Add(1) {
+		case 1:
 			return "", &net.DNSError{Err: "no such host", Name: "minio-0.invalid", IsNotFound: true}
+		case 2:
+			return "192.0.2.10:9000", nil
+		default:
+			return srv.Listener.Addr().String(), nil
 		}
-		return srv.Listener.Addr().String(), nil
 	}
-	tr, _ := testTransport(t, newSink(t), nil, route)
+	s := newSink(t)
+	tr, _ := testTransport(t, s, nil, route)
 	// .invalid never resolves (RFC 6761), like a pod name not yet in DNS.
 	_, port, _ := net.SplitHostPort(srv.Listener.Addr().String())
 	c := NewClient(mustURL(t, "http://minio-0.invalid:"+port), tr, testAuth)
-	if err := call(t, c); err == nil {
-		t.Fatal("first call: want the lookup failure")
+	err := call(t, c)
+	if err == nil || strings.Contains(err.Error(), "refusing to send") {
+		t.Fatalf("first call: error = %v, want the lookup failure and no plaintext refusal", err)
 	}
+	wantRefusal(t, call(t, c))
+	wantNothingSent(t, s)
 	if err := call(t, c); err != nil {
-		t.Fatalf("second call, once the name resolves to this host: %v", err)
+		t.Fatalf("third call, once the name resolves to this host: %v", err)
 	}
 	if got := gotAuth(); got != "Bearer test-token" {
 		t.Fatalf("peer saw Authorization %q, want the bearer token", got)

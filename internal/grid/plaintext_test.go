@@ -100,14 +100,26 @@ func TestConnectWSPlaintextPolicy(t *testing.T) {
 }
 
 // TestConnectWSUnknownSchemeFailsClosed asserts that a remote whose scheme
-// the policy does not know is refused without dialing, whatever the setting.
+// the policy does not know is refused by the plaintext guard, without
+// dialing, whatever the setting. The WebSocket dialer would also reject an
+// ftp:// URL on its own, so the test checks for the guard's refusal, not just
+// for any error.
 func TestConnectWSUnknownSchemeFailsClosed(t *testing.T) {
-	t.Setenv(internode.EnvInternodeAllowPlaintext, "")
-	dial := func(ctx context.Context, network, address string) (net.Conn, error) {
-		t.Fatal("dialed a remote with an unknown scheme")
-		return nil, nil
-	}
-	if _, err := ConnectWS(dial, func() string { return "test-token" }, nil)(context.Background(), "ftp://192.0.2.10:9000"); err == nil {
-		t.Fatal("want an error for an unknown scheme")
+	for _, mode := range []string{"", "off"} {
+		t.Run("mode="+mode, func(t *testing.T) {
+			t.Setenv(internode.EnvInternodeAllowPlaintext, mode)
+			dials := 0
+			dial := func(ctx context.Context, network, address string) (net.Conn, error) {
+				dials++
+				return nil, io.EOF
+			}
+			_, err := ConnectWS(dial, func() string { return "test-token" }, nil)(context.Background(), "ftp://192.0.2.10:9000")
+			if err == nil || !strings.Contains(err.Error(), "refusing to send the internode auth token") {
+				t.Fatalf("error = %v, want the plaintext refusal", err)
+			}
+			if dials != 0 {
+				t.Fatalf("dialed %d time(s) for an unknown scheme, want 0", dials)
+			}
+		})
 	}
 }
