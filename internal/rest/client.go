@@ -469,7 +469,11 @@ func NewClient(uu *url.URL, tr http.RoundTripper, auth func() string) *Client {
 // happened on. A request that the transport would send through a proxy is
 // refused outright: the dialed address is then the proxy's, so a proxy on
 // this host would pass the check and forward the token in cleartext to a
-// peer that may be on another host.
+// peer that may be on another host. The dialer cannot tell a plaintext
+// connection from one that will carry TLS, so the check applies to every
+// connection this client opens: a local peer's redirect to an https:// URL on
+// another host is refused too. Internode peers do not redirect, so that costs
+// nothing in practice, and refusing errs on the safe side.
 //
 // For an https:// URL the transport needs no guard, since every connection is
 // TLS, but net/http re-sends Authorization on a same-host redirect, https to
