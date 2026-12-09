@@ -18,6 +18,8 @@
 package cmd
 
 import (
+	"errors"
+	"net"
 	"net/url"
 	"strings"
 	"testing"
@@ -166,5 +168,52 @@ func TestAppendInternodePlaintextWarning(t *testing.T) {
 	t.Setenv(internode.EnvInternodeAllowPlaintext, "off")
 	if _, err := appendInternodePlaintextWarning(nil, plaintext); err == nil || !strings.Contains(err.Error(), internode.AllowPlaintextHint()) {
 		t.Fatalf("strict: error = %v, want the refusal with the shared hint", err)
+	}
+}
+
+// TestCheckInternodePlaintextChecksSharedNameOffHost asserts that another
+// endpoint under this server's host name is still checked when that name also
+// resolves to an address on another host. Endpoint setup counts a host as
+// local when any one of its addresses is, so without this such a peer got no
+// startup warning (default) and no refusal (strict). A name that resolves only
+// to this host, or does not resolve yet, is still skipped.
+func TestCheckInternodePlaintextChecksSharedNameOffHost(t *testing.T) {
+	orig := internodeLookupIP
+	t.Cleanup(func() { internodeLookupIP = orig })
+
+	pools := func() EndpointServerPools {
+		p := internodeTestPools(t,
+			"http://minio-0.minio.invalid:9000/d1",
+			"http://minio-0.minio.invalid:9001/d1", // same name, another port
+		)
+		p[0].Endpoints[0].IsLocal = true
+		return p
+	}
+	tests := []struct {
+		name        string
+		mode        string
+		resolves    []net.IP
+		lookupErr   error
+		wantWarning bool
+		wantErr     bool
+	}{
+		{name: "strict refuses a shared name that also resolves off-host", mode: "off", resolves: []net.IP{net.ParseIP("127.0.0.1"), net.ParseIP("192.0.2.10")}, wantErr: true},
+		{name: "default warns about a shared name that also resolves off-host", mode: "", resolves: []net.IP{net.ParseIP("127.0.0.1"), net.ParseIP("192.0.2.10")}, wantWarning: true},
+		{name: "strict skips a shared name that resolves only to this host", mode: "off", resolves: []net.IP{net.ParseIP("127.0.0.1")}},
+		{name: "default skips a shared name that resolves only to this host", mode: "", resolves: []net.IP{net.ParseIP("127.0.0.1")}},
+		{name: "strict skips a shared name that does not resolve yet", mode: "off", lookupErr: errors.New("no such host")},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv(internode.EnvInternodeAllowPlaintext, tt.mode)
+			internodeLookupIP = func(string) ([]net.IP, error) { return tt.resolves, tt.lookupErr }
+			warning, err := checkInternodePlaintext(pools())
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("err = %v, want error: %v", err, tt.wantErr)
+			}
+			if (warning != "") != tt.wantWarning {
+				t.Fatalf("warning = %q, want a warning: %v", warning, tt.wantWarning)
+			}
+		})
 	}
 }

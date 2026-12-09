@@ -753,30 +753,45 @@ func initializeLogRotate(ctx *cli.Context) (io.WriteCloser, error) {
 // so existing http:// clusters keep working, and it returns a warning naming
 // how many hosts would receive the token unencrypted (empty if none).
 //
-// Endpoints of this server (IsLocal), and other endpoints with the same host
-// name (another server process on this host), are skipped without resolving
-// the name again: IsLocal was already worked out when the endpoints were
-// set up, and a fresh lookup that fails (a pod name not yet in DNS, say)
-// would otherwise count this host as another one and stop the server. The
-// transports still check every connection at dial time (see internal/internode).
+// Endpoints of this server (IsLocal) are skipped without resolving the name
+// again: IsLocal was already worked out when the endpoints were set up, and a
+// fresh lookup that fails (a pod name not yet in DNS, say) would otherwise
+// count this host as another one and stop the server. Other endpoints with
+// the same host name (another server process on this host, on another port)
+// are skipped too, unless the name resolves to an address that is not on
+// this host. IsLocal counts a host as local when any one of its addresses is,
+// while the strict policy needs every address to be, so such a name is
+// checked like any other host. The transports still check every connection
+// at dial time (see internal/internode).
 func checkInternodePlaintext(endpoints EndpointServerPools) (warning string, err error) {
 	allow, parseErr := internode.AllowPlaintextSetting()
-	localHosts := map[string]struct{}{}
+	localHosts := map[string]bool{}
 	for _, pool := range endpoints {
 		for _, endpoint := range pool.Endpoints {
 			if endpoint.Type() == URLEndpointType && endpoint.IsLocal {
-				localHosts[strings.ToLower(endpoint.Hostname())] = struct{}{}
+				localHosts[strings.ToLower(endpoint.Hostname())] = true
 			}
 		}
 	}
+	sharedNameOffHost := map[string]bool{}
 	offHosts := map[string]struct{}{}
 	for _, pool := range endpoints {
 		for _, endpoint := range pool.Endpoints {
 			if endpoint.Type() != URLEndpointType {
 				continue
 			}
-			if _, ok := localHosts[strings.ToLower(endpoint.Hostname())]; ok {
+			if endpoint.IsLocal {
 				continue
+			}
+			if host := strings.ToLower(endpoint.Hostname()); localHosts[host] {
+				leaves, ok := sharedNameOffHost[host]
+				if !ok {
+					leaves = sharedNameLeavesHost(host)
+					sharedNameOffHost[host] = leaves
+				}
+				if !leaves {
+					continue
+				}
 			}
 			if internode.RefusePlaintextTokenURL(endpoint.String()) {
 				reason := fmt.Sprintf("which %s=off forbids", internode.EnvInternodeAllowPlaintext)
@@ -797,6 +812,27 @@ func checkInternodePlaintext(endpoints EndpointServerPools) (warning string, err
 	}
 	return fmt.Sprintf("%d internode peer(s) on other hosts use plaintext http://, so the cluster auth token crosses the network unencrypted. Use https:// endpoints, or set %s=off to refuse plaintext internode connections",
 		len(offHosts), internode.EnvInternodeAllowPlaintext), nil
+}
+
+// internodeLookupIP resolves a host name for checkInternodePlaintext. It is a
+// package variable so tests can stub name resolution.
+var internodeLookupIP = net.LookupIP
+
+// sharedNameLeavesHost reports whether host, a name that this server's own
+// endpoints also use, resolves to an address that is not on this host. A name
+// that does not resolve (yet) is taken to be this host, as IsLocal says; the
+// dial-time check still applies to it.
+func sharedNameLeavesHost(host string) bool {
+	ips, err := internodeLookupIP(host)
+	if err != nil {
+		return false
+	}
+	for _, ip := range ips {
+		if !internode.IsLocalIP(ip) {
+			return true
+		}
+	}
+	return false
 }
 
 // appendInternodePlaintextWarning runs checkInternodePlaintext for the startup

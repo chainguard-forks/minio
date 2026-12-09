@@ -302,6 +302,12 @@ func isLocalHost(host string) bool {
 	return true
 }
 
+// IsLocalIP reports whether ip is loopback or one of this host's own
+// interface addresses, the test the strict policy applies to each connection.
+func IsLocalIP(ip net.IP) bool {
+	return isLocalIP(ip)
+}
+
 // isLocalIP reports whether ip is loopback or one of this host's own
 // interface addresses.
 func isLocalIP(ip net.IP) bool {
