@@ -273,3 +273,41 @@ func TestCheckInternodePlaintextResolvesSharedNameOnce(t *testing.T) {
 		})
 	}
 }
+
+// TestCheckInternodePlaintextSkipsOwnEndpointOffHostName asserts that this
+// server's own endpoints are skipped on IsLocal alone, without a lookup, even
+// when their name also resolves to an address on another host. Without that
+// skip the shared-name check would apply to the server's own endpoint, find
+// the off-host address and refuse (strict) or warn about (default) the
+// server itself. No other endpoint shares the name, so nothing else skips it.
+func TestCheckInternodePlaintextSkipsOwnEndpointOffHostName(t *testing.T) {
+	orig := internodeLookupIP
+	t.Cleanup(func() { internodeLookupIP = orig })
+
+	for _, mode := range []string{"off", ""} {
+		t.Run("mode="+mode, func(t *testing.T) {
+			t.Setenv(internode.EnvInternodeAllowPlaintext, mode)
+			lookups := 0
+			internodeLookupIP = func(string) ([]net.IP, error) {
+				lookups++
+				return []net.IP{net.ParseIP("127.0.0.1"), net.ParseIP("192.0.2.10")}, nil
+			}
+			pools := internodeTestPools(t,
+				"http://minio-0.minio.invalid:9000/d1",
+				"http://minio-0.minio.invalid:9000/d2",
+			)
+			pools[0].Endpoints[0].IsLocal = true
+			pools[0].Endpoints[1].IsLocal = true
+			warning, err := checkInternodePlaintext(pools)
+			if err != nil {
+				t.Fatalf("check refused this server's own endpoints: %v", err)
+			}
+			if warning != "" {
+				t.Fatalf("check warned about this server's own endpoints: %q", warning)
+			}
+			if lookups != 0 {
+				t.Fatalf("this server's own endpoints were resolved %d times, want none", lookups)
+			}
+		})
+	}
+}
