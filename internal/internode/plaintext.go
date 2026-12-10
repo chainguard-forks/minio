@@ -69,6 +69,13 @@ const EnvInternodeAllowPlaintext = "MINIO_INTERNODE_ALLOW_PLAINTEXT"
 //
 // A nil URL, and any unknown or missing scheme, fails closed (refused).
 func RefusePlaintextToken(u *url.URL) bool {
+	return refusePlaintextToken(u, isLocalHost)
+}
+
+// refusePlaintextToken is RefusePlaintextToken with the test for "is this
+// host name on this host" supplied by the caller. onHost is called only when
+// the policy needs it, so the default policy never resolves the peer.
+func refusePlaintextToken(u *url.URL, onHost func(host string) bool) bool {
 	if u == nil {
 		return true
 	}
@@ -84,7 +91,7 @@ func RefusePlaintextToken(u *url.URL) bool {
 		if allowPlaintext() {
 			return false
 		}
-		return !isLocalHost(u.Hostname())
+		return !onHost(u.Hostname())
 	default:
 		// Unknown or missing scheme: fail closed rather than assume it is safe.
 		return true
@@ -190,13 +197,22 @@ func AllowPlaintextHint() string {
 // such a peer crosses the network in cleartext; the server uses this to warn at
 // startup when the default allows it.
 func PlaintextOffHost(remote string) bool {
+	return PlaintextOffHostWith(remote, isLocalHost)
+}
+
+// PlaintextOffHostWith is PlaintextOffHost with the test for "is this host
+// name on this host" supplied by the caller, such as LocalHostIPs over an
+// answer the caller already has, so a check that needs the same name's
+// addresses for more than one decision can resolve it once. onHost is called
+// only for a plaintext scheme.
+func PlaintextOffHostWith(remote string, onHost func(host string) bool) bool {
 	u, err := url.Parse(remote)
 	if err != nil {
 		return false
 	}
 	switch strings.ToLower(u.Scheme) {
 	case "http", "ws":
-		return !isLocalHost(u.Hostname())
+		return !onHost(u.Hostname())
 	default:
 		return false
 	}
@@ -205,11 +221,19 @@ func PlaintextOffHost(remote string) bool {
 // RefusePlaintextTokenURL is RefusePlaintextToken for a raw endpoint string
 // such as "http://host:9000". An unparseable endpoint fails closed (refused).
 func RefusePlaintextTokenURL(remote string) bool {
+	return RefusePlaintextTokenURLWith(remote, isLocalHost)
+}
+
+// RefusePlaintextTokenURLWith is RefusePlaintextTokenURL with the test for
+// "is this host name on this host" supplied by the caller, as for
+// PlaintextOffHostWith. onHost is called only under the strict policy for a
+// plaintext scheme.
+func RefusePlaintextTokenURLWith(remote string, onHost func(host string) bool) bool {
 	u, err := url.Parse(remote)
 	if err != nil {
 		return true
 	}
-	return RefusePlaintextToken(u)
+	return refusePlaintextToken(u, onHost)
 }
 
 // lookupHostIPs resolves host to its IP addresses. It is a package variable so
@@ -288,7 +312,22 @@ func isLocalHost(host string) bool {
 		return true
 	}
 	ips, err := lookupHostIPs(host)
-	if err != nil {
+	return LocalHostIPs(host, ips, err)
+}
+
+// LocalHostIPs is the decision isLocalHost makes, taken from an answer the
+// caller already has: ips and lookupErr are what resolving host returned.
+// "localhost" is local whatever the answer; otherwise every address must be
+// loopback or one of this host's own, and a failed or empty answer is not
+// local (fails closed).
+func LocalHostIPs(host string, ips []net.IP, lookupErr error) bool {
+	if host == "" {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	if lookupErr != nil {
 		return false
 	}
 	if len(ips) == 0 {

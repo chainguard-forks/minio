@@ -217,3 +217,59 @@ func TestCheckInternodePlaintextChecksSharedNameOffHost(t *testing.T) {
 		})
 	}
 }
+
+// TestCheckInternodePlaintextResolvesSharedNameOnce asserts that one check
+// decides everything about a shared host name from a single lookup. DNS that
+// returns a different subset of its records on each lookup could otherwise
+// show an off-host address to the decision "does this name leave the host"
+// and hide it from the decision "is this endpoint refused (strict) or counted
+// in the warning (default)", so the peer would be skipped. The stub answers
+// the first lookup with an address on another host and every later one with
+// this host only. The host is an IP literal on this host, so a lookup made
+// outside the stub sees this host only as well: any decision not taken from
+// the first answer would accept the peer.
+func TestCheckInternodePlaintextResolvesSharedNameOnce(t *testing.T) {
+	orig := internodeLookupIP
+	t.Cleanup(func() { internodeLookupIP = orig })
+
+	pools := func() EndpointServerPools {
+		p := internodeTestPools(t,
+			"http://127.0.0.1:9000/d1",
+			"http://127.0.0.1:9001/d1", // same name, another port
+		)
+		p[0].Endpoints[0].IsLocal = true
+		return p
+	}
+	tests := []struct {
+		name        string
+		mode        string
+		wantWarning bool
+		wantErr     bool
+	}{
+		{name: "strict refuses from the first answer", mode: "off", wantErr: true},
+		{name: "default warns from the first answer", mode: "", wantWarning: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv(internode.EnvInternodeAllowPlaintext, tt.mode)
+			lookups := 0
+			internodeLookupIP = func(string) ([]net.IP, error) {
+				lookups++
+				if lookups == 1 {
+					return []net.IP{net.ParseIP("127.0.0.1"), net.ParseIP("192.0.2.10")}, nil
+				}
+				return []net.IP{net.ParseIP("127.0.0.1")}, nil
+			}
+			warning, err := checkInternodePlaintext(pools())
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("err = %v, want error: %v", err, tt.wantErr)
+			}
+			if (warning != "") != tt.wantWarning {
+				t.Fatalf("warning = %q, want a warning: %v", warning, tt.wantWarning)
+			}
+			if lookups != 1 {
+				t.Fatalf("the shared name was resolved %d times, want once", lookups)
+			}
+		})
+	}
+}

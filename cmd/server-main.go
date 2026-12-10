@@ -761,10 +761,20 @@ func initializeLogRotate(ctx *cli.Context) (io.WriteCloser, error) {
 // are skipped too, unless the name resolves to an address that is not on
 // this host. IsLocal counts a host as local when any one of its addresses is,
 // while the strict policy needs every address to be, so such a name is
-// checked like any other host. The transports still check every connection
-// at dial time (see internal/internode).
+// checked like any other host. Each host name is resolved at most once per
+// call and every decision about it (whether a shared name leaves this host,
+// whether the endpoint is refused or counted in the warning) is made from
+// that one answer: DNS that returns a different subset of its records on
+// each lookup could otherwise show an off-host address to one decision and
+// hide it from the next. The transports still check every connection at dial
+// time (see internal/internode).
 func checkInternodePlaintext(endpoints EndpointServerPools) (warning string, err error) {
 	allow, parseErr := internode.AllowPlaintextSetting()
+	resolve := newInternodeResolver()
+	onHost := func(host string) bool {
+		ips, err := resolve(host)
+		return internode.LocalHostIPs(host, ips, err)
+	}
 	localHosts := map[string]bool{}
 	for _, pool := range endpoints {
 		for _, endpoint := range pool.Endpoints {
@@ -786,14 +796,14 @@ func checkInternodePlaintext(endpoints EndpointServerPools) (warning string, err
 			if host := strings.ToLower(endpoint.Hostname()); localHosts[host] {
 				leaves, ok := sharedNameOffHost[host]
 				if !ok {
-					leaves = sharedNameLeavesHost(host)
+					leaves = sharedNameLeavesHost(resolve(host))
 					sharedNameOffHost[host] = leaves
 				}
 				if !leaves {
 					continue
 				}
 			}
-			if internode.RefusePlaintextTokenURL(endpoint.String()) {
+			if internode.RefusePlaintextTokenURLWith(endpoint.String(), onHost) {
 				reason := fmt.Sprintf("which %s=off forbids", internode.EnvInternodeAllowPlaintext)
 				if parseErr != nil {
 					reason = fmt.Sprintf("which the strict policy forbids (%s=%q is not a recognized value, so the strict policy applies)",
@@ -802,7 +812,7 @@ func checkInternodePlaintext(endpoints EndpointServerPools) (warning string, err
 				return "", fmt.Errorf("internode endpoint %q would transmit the cluster auth token over a plaintext (non-TLS) connection, %s; use https:// endpoints, or %s",
 					endpoint.String(), reason, internode.AllowPlaintextHint())
 			}
-			if allow && internode.PlaintextOffHost(endpoint.String()) {
+			if allow && internode.PlaintextOffHostWith(endpoint.String(), onHost) {
 				offHosts[endpoint.Host] = struct{}{}
 			}
 		}
@@ -818,12 +828,33 @@ func checkInternodePlaintext(endpoints EndpointServerPools) (warning string, err
 // package variable so tests can stub name resolution.
 var internodeLookupIP = net.LookupIP
 
-// sharedNameLeavesHost reports whether host, a name that this server's own
-// endpoints also use, resolves to an address that is not on this host. A name
-// that does not resolve (yet) is taken to be this host, as IsLocal says; the
-// dial-time check still applies to it.
-func sharedNameLeavesHost(host string) bool {
-	ips, err := internodeLookupIP(host)
+// newInternodeResolver returns a function that resolves a host name with
+// internodeLookupIP once and returns that same answer, error included, on
+// every later call for the name, so one checkInternodePlaintext call decides
+// everything about a name from a single lookup.
+func newInternodeResolver() func(host string) ([]net.IP, error) {
+	type answer struct {
+		ips []net.IP
+		err error
+	}
+	answers := map[string]answer{}
+	return func(host string) ([]net.IP, error) {
+		key := strings.ToLower(host)
+		a, ok := answers[key]
+		if !ok {
+			a.ips, a.err = internodeLookupIP(host)
+			answers[key] = a
+		}
+		return a.ips, a.err
+	}
+}
+
+// sharedNameLeavesHost reports whether a name that this server's own
+// endpoints also use, which resolved to ips (or failed with err), has an
+// address that is not on this host. A name that does not resolve (yet) is
+// taken to be this host, as IsLocal says; the dial-time check still applies
+// to it.
+func sharedNameLeavesHost(ips []net.IP, err error) bool {
 	if err != nil {
 		return false
 	}
