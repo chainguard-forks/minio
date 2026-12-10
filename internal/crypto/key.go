@@ -130,7 +130,16 @@ func (key *ObjectKey) Unseal(extKey []byte, sealedKey SealedKey, domain, bucket,
 		unsealConfig = sio.Config{MinVersion: sio.Version10, Key: sha.Sum(nil)}
 	}
 
-	if out, err := sio.DecryptBuffer(key[:0], sealedKey.Key[:], unsealConfig); len(out) != 32 || err != nil {
+	// Decrypt from a copy of the sealed key, not from sealedKey.Key itself.
+	// A slice of sealedKey.Key points into the SealedKey value, which also
+	// holds a Go pointer (the Algorithm string). With a cgo-backed crypto
+	// implementation (e.g. OpenSSL in FIPS builds) the AES-GCM tag is passed
+	// to C as an untyped pointer into that slice, so the runtime cgo check
+	// scans the whole SealedKey, finds the string pointer and panics with
+	// "cgo argument has Go pointer to unpinned Go pointer". The copy is a
+	// plain byte array without any pointers. Do not remove it.
+	sealed := sealedKey.Key
+	if out, err := sio.DecryptBuffer(key[:0], sealed[:], unsealConfig); len(out) != 32 || err != nil {
 		return ErrSecretKeyMismatch
 	}
 	return nil
