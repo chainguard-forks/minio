@@ -47,10 +47,14 @@ const (
 // sink is a local listener standing in for every off-host address. It records
 // all bytes received, so a test can tell whether the token reached the wire.
 type sink struct {
-	ln  net.Listener
-	mu  sync.Mutex
-	got bytes.Buffer
-	wg  sync.WaitGroup
+	ln   net.Listener
+	mu   sync.Mutex
+	cond *sync.Cond // signalled, under mu, when a connection is accepted or finishes
+	got  bytes.Buffer
+
+	dialed   int // connections the test dialer made to the sink
+	accepted int // connections the sink accepted
+	open     int // accepted connections still being read
 }
 
 func newSink(t *testing.T) *sink {
@@ -60,15 +64,25 @@ func newSink(t *testing.T) *sink {
 		t.Fatal(err)
 	}
 	s := &sink{ln: ln}
+	s.cond = sync.NewCond(&s.mu)
 	go func() {
 		for {
 			c, err := ln.Accept()
 			if err != nil {
 				return
 			}
-			s.wg.Add(1)
+			s.mu.Lock()
+			s.accepted++
+			s.open++
+			s.cond.Broadcast()
+			s.mu.Unlock()
 			go func() {
-				defer s.wg.Done()
+				defer func() {
+					s.mu.Lock()
+					s.open--
+					s.cond.Broadcast()
+					s.mu.Unlock()
+				}()
 				defer c.Close()
 				// Read the request head, then hang up.
 				buf := make([]byte, 4096)
@@ -90,12 +104,23 @@ func newSink(t *testing.T) *sink {
 	return s
 }
 
-// received returns everything the sink has been sent, once every connection
-// it accepted so far has finished.
+// connected records that the test dialer made a connection to the sink. The
+// sink may accept it later; received waits for that.
+func (s *sink) connected() {
+	s.mu.Lock()
+	s.dialed++
+	s.mu.Unlock()
+}
+
+// received returns everything the sink has been sent, once it has accepted
+// every connection the test dialer made to it and every connection it
+// accepted has finished.
 func (s *sink) received() string {
-	s.wg.Wait()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	for s.accepted < s.dialed || s.open > 0 {
+		s.cond.Wait()
+	}
 	return s.got.String()
 }
 
@@ -141,6 +166,7 @@ func testTransport(t *testing.T, s *sink, proxy func(*http.Request) (*url.URL, e
 			if err != nil {
 				return nil, err
 			}
+			s.connected()
 			return remoteConn{Conn: c, remote: remote}, nil
 		},
 	}
