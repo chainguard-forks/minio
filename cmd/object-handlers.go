@@ -27,7 +27,6 @@ import (
 	"io"
 	"maps"
 	"net/http"
-	"net/http/httptest"
 	"net/textproto"
 	"net/url"
 	"os"
@@ -3442,6 +3441,64 @@ func (api objectAPIHandlers) DeleteObjectTaggingHandler(w http.ResponseWriter, r
 	})
 }
 
+// discardResponseWriter is a no-op http.ResponseWriter that drains all
+// writes without retaining them in memory. It is used to consume the output
+// of a background S3 Select restore, which is never streamed back to any
+// client, so that an arbitrarily large result set cannot be buffered on the
+// server and exhaust its memory.
+type discardResponseWriter struct {
+	header http.Header
+}
+
+func (d *discardResponseWriter) Header() http.Header {
+	if d.header == nil {
+		d.header = http.Header{}
+	}
+	return d.header
+}
+
+func (d *discardResponseWriter) Write(p []byte) (int, error) { return len(p), nil }
+
+func (d *discardResponseWriter) WriteHeader(int) {}
+
+// selectRestoreLogIf logs the errors of a background restore?select. It is a
+// variable so that tests can check what is logged.
+var selectRestoreLogIf = s3LogIf
+
+// runSelectRestore runs the SELECT of a background restore?select over the
+// object that getObject reads, and drains its output. The output is not
+// returned to any client, so it is discarded as it is produced
+// (discardResponseWriter) and body logging stays off, so an arbitrarily large
+// result set is never buffered on the server.
+//
+// The handler has already answered the client when this runs, so there is no
+// http.ResponseWriter to write an error to: every failure (the object size,
+// opening the object, evaluating the SELECT) is logged through
+// selectRestoreLogIf instead. It returns the recorder it drained into, or nil
+// if the SELECT did not run, so tests can check what was produced and what was
+// kept.
+func runSelectRestore(ctx context.Context, sp *s3select.S3Select, bucket, object string, objInfo ObjectInfo, getObject func(offset int64) (io.ReadCloser, error)) *xhttp.ResponseRecorder {
+	actualSize, err := objInfo.GetActualSize()
+	if err != nil {
+		selectRestoreLogIf(ctx, fmt.Errorf("unable to compute size for SELECT restore of %s/%s: %w", bucket, object, err))
+		return nil
+	}
+
+	rsc := s3select.NewObjectReadSeekCloser(getObject, actualSize)
+	defer rsc.Close()
+	if err = sp.Open(rsc); err != nil {
+		selectRestoreLogIf(ctx, fmt.Errorf("unable to open SELECT parameters for restore of %s/%s: %w", bucket, object, err))
+		return nil
+	}
+	defer sp.Close()
+
+	rw := xhttp.NewResponseRecorder(&discardResponseWriter{})
+	if err = sp.Evaluate(rw); err != nil {
+		selectRestoreLogIf(ctx, fmt.Errorf("unable to evaluate SELECT for restore of %s/%s: %w", bucket, object, err))
+	}
+	return rw
+}
+
 // RestoreObjectHandler - POST restore object handler.
 // ----------
 func (api objectAPIHandlers) PostRestoreObjectHandler(w http.ResponseWriter, r *http.Request) {
@@ -3565,13 +3622,14 @@ func (api objectAPIHandlers) PostRestoreObjectHandler(w http.ResponseWriter, r *
 	go func() {
 		rctx := GlobalContext
 		if !rreq.SelectParameters.IsEmpty() {
-			actualSize, err := objInfo.GetActualSize()
-			if err != nil {
-				writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
-				return
-			}
-
-			objectRSC := s3select.NewObjectReadSeekCloser(
+			// The response to the client has already been sent and the handler
+			// has returned, so w is no longer usable here: runSelectRestore
+			// logs its errors rather than writing them to w (writing would
+			// race the completed request and emit a superfluous WriteHeader).
+			// It also drains the SELECT output without buffering it: an
+			// authenticated restore?select could otherwise buffer an
+			// arbitrarily large result set and exhaust the node's RAM.
+			runSelectRestore(rctx, &rreq.SelectParameters.S3Select, bucket, object, objInfo,
 				func(offset int64) (io.ReadCloser, error) {
 					rs := &HTTPRangeSpec{
 						IsSuffixLength: false,
@@ -3580,33 +3638,7 @@ func (api objectAPIHandlers) PostRestoreObjectHandler(w http.ResponseWriter, r *
 					}
 					return getTransitionedObjectReader(rctx, bucket, object, rs, r.Header,
 						objInfo, ObjectOptions{VersionID: objInfo.VersionID})
-				},
-				actualSize,
-			)
-			defer objectRSC.Close()
-			if err = rreq.SelectParameters.Open(objectRSC); err != nil {
-				if serr, ok := err.(s3select.SelectError); ok {
-					encodedErrorResponse := encodeResponse(APIErrorResponse{
-						Code:       serr.ErrorCode(),
-						Message:    serr.ErrorMessage(),
-						BucketName: bucket,
-						Key:        object,
-						Resource:   r.URL.Path,
-						RequestID:  w.Header().Get(xhttp.AmzRequestID),
-						HostID:     globalDeploymentID(),
-					})
-					writeResponse(w, serr.HTTPStatusCode(), encodedErrorResponse, mimeXML)
-				} else {
-					writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
-				}
-				return
-			}
-			nr := httptest.NewRecorder()
-			rw := xhttp.NewResponseRecorder(nr)
-			rw.LogErrBody = true
-			rw.LogAllBody = true
-			rreq.SelectParameters.Evaluate(rw)
-			rreq.SelectParameters.Close()
+				})
 			return
 		}
 		opts := ObjectOptions{

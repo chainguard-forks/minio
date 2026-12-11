@@ -34,6 +34,7 @@ import (
 	miniogopolicy "github.com/minio/minio-go/v7/pkg/policy"
 	"github.com/minio/minio-go/v7/pkg/tags"
 	"github.com/minio/pkg/v3/policy"
+	"github.com/minio/pkg/v3/policy/condition"
 )
 
 // PolicySys - policy subsystem.
@@ -74,6 +75,95 @@ func getSTSConditionValues(r *http.Request, lc string, cred auth.Credentials) ma
 	}
 	return m
 }
+
+// reservedConditionKeys are policy condition keys derived from trusted
+// request context (TLS state, source IP, authenticated identity, auth type,
+// etc.). Attacker-controlled headers and query parameters must never be merged
+// into these keys: doing so would let a request spoof its own authorization
+// context (e.g. SourceIp, userid, authType) and bypass bucket/IAM/KMS policy
+// conditions. Keys are compared case-insensitively (lower-cased) so that
+// query/header casing variants cannot smuggle a collision through.
+var reservedConditionKeys = map[string]struct{}{
+	"currenttime":        {},
+	"epochtime":          {},
+	"securetransport":    {},
+	"sourceip":           {},
+	"useragent":          {},
+	"referer":            {},
+	"principaltype":      {},
+	"userid":             {},
+	"username":           {},
+	"versionid":          {},
+	"signatureversion":   {},
+	"authtype":           {},
+	"locationconstraint": {},
+	"signatureage":       {},
+	"groups":             {},
+
+	// Keys the server fills in from parsed request data, either here (the
+	// object lock and tagging keys, from the X-Amz-Object-Lock-* and
+	// X-Amz-Tagging headers) or in the caller after this function returns
+	// (DurationSeconds for access key expiry, object-lock-* for
+	// PutObjectRetention). A request header or query parameter with the bare
+	// key name must not stand in for those values.
+	"durationseconds":                      {},
+	"object-lock-mode":                     {},
+	"object-lock-legal-hold":               {},
+	"object-lock-retain-until-date":        {},
+	"object-lock-remaining-retention-days": {},
+	"requestobjecttagkeys":                 {},
+}
+
+// reservedConditionKeyPrefixes are lower-cased prefixes of condition keys the
+// server derives from the X-Amz-Tagging header (ExistingObjectTag/<tag>,
+// RequestObjectTag/<tag>). Request keys with these prefixes are never merged.
+var reservedConditionKeyPrefixes = []string{
+	"existingobjecttag/",
+	"requestobjecttag/",
+}
+
+// isReservedConditionKey reports whether a request header or query parameter
+// named key must be kept out of the condition values.
+func isReservedConditionKey(key string) bool {
+	lk := strings.ToLower(key)
+	if _, reserved := reservedConditionKeys[lk]; reserved {
+		return true
+	}
+	for _, prefix := range reservedConditionKeyPrefixes {
+		if strings.HasPrefix(lk, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// setServerConditionValue sets a condition value that the server computed
+// after getConditionValues returned. Condition lookup tries the canonical
+// header form of a key before the exact key, so every case variant of key is
+// removed first: otherwise a request-derived entry under another casing could
+// shadow the value the server set.
+func setServerConditionValue(condValues map[string][]string, key string, values []string) {
+	for k := range condValues {
+		if strings.EqualFold(k, key) {
+			delete(condValues, k)
+		}
+	}
+	condValues[key] = values
+}
+
+// reservedClaimKeys are the condition key names (prefix stripped, lower-cased)
+// of every supported identity claim: the jwt:* keys and the ldap:* keys. They
+// are reserved whether or not the credential carries the claim, and whatever
+// the claim's type, so a request header or query parameter can never supply a
+// value for a claim condition that the authenticated identity does not.
+var reservedClaimKeys = func() map[string]struct{} {
+	keys := map[string]struct{}{}
+	names := append([]condition.KeyName{condition.LDAPUser, condition.LDAPUsername, condition.LDAPGroups}, condition.JWTKeys...)
+	for _, k := range names {
+		keys[strings.ToLower(k.Name())] = struct{}{}
+	}
+	return keys
+}()
 
 func getConditionValues(r *http.Request, lc string, cred auth.Credentials) map[string][]string {
 	currTime := UTCNow()
@@ -170,53 +260,39 @@ func getConditionValues(r *http.Request, lc string, cred auth.Credentials) map[s
 		xhttp.AmzObjectLockLegalHold,
 		xhttp.AmzObjectLockRetainUntilDate,
 	} {
-		if values, ok := cloneHeader[objLock]; ok {
-			args[strings.TrimPrefix(objLock, "X-Amz-")] = values
+		// The object lock code reads only the first value of each of these
+		// headers (h.Get in internal/bucket/object/lock), so the policy is
+		// given that value alone. Passing every value of a repeated header
+		// would let a condition match a value that is never stored.
+		if values, ok := cloneHeader[objLock]; ok && len(values) > 0 {
+			args[strings.TrimPrefix(objLock, "X-Amz-")] = []string{values[0]}
 		}
 		cloneHeader.Del(objLock)
 	}
 
-	for key, values := range cloneHeader {
-		if strings.EqualFold(key, xhttp.AmzObjectTagging) {
-			continue
-		}
-		if existingValues, found := args[key]; found {
-			args[key] = append(existingValues, values...)
-		} else {
-			args[key] = values
-		}
-	}
-
-	cloneURLValues := make(url.Values, len(r.Form))
-	maps.Copy(cloneURLValues, r.Form)
-
-	for _, objLock := range []string{
-		xhttp.AmzObjectLockMode,
-		xhttp.AmzObjectLockLegalHold,
-		xhttp.AmzObjectLockRetainUntilDate,
-	} {
-		if values, ok := cloneURLValues[objLock]; ok {
-			args[strings.TrimPrefix(objLock, "X-Amz-")] = values
-		}
-		cloneURLValues.Del(objLock)
-	}
-
-	for key, values := range cloneURLValues {
-		if existingValues, found := args[key]; found {
-			args[key] = append(existingValues, values...)
-		} else {
-			args[key] = values
-		}
-	}
-
-	// JWT specific values
+	// JWT/STS/LDAP claim values and group memberships are derived from the
+	// authenticated identity, so they are populated before the request
+	// headers/query parameters are merged and must never be overridden by them.
+	// Record their lower-cased keys so the merge loops below skip any colliding
+	// request key. The collision is matched case-insensitively because policy
+	// condition lookup canonicalizes the key (a `jwt:email` condition resolves
+	// "email" via http.CanonicalHeaderKey to "Email"), so an attacker header or
+	// query parameter named "Email" would otherwise shadow the trusted claim
+	// value and spoof the identity.
 	//
-	// Add all string claims
+	// The keys of all supported claims are reserved up front (reservedClaimKeys)
+	// so that a claim the credential lacks, or carries as a non-string, cannot
+	// be filled in from the request either. Every claim the credential does
+	// carry is reserved too, whatever its type, which covers custom claims.
+	claimKeys := make(map[string]struct{}, len(reservedClaimKeys)+len(claims)+1)
+	maps.Copy(claimKeys, reservedClaimKeys)
+
+	// Add all string claims (trimming any LDAP-specific prefix).
 	for k, v := range claims {
-		vStr, ok := v.(string)
-		if ok {
-			// Trim any LDAP specific prefix
-			args[strings.ToLower(strings.TrimPrefix(k, "ldap"))] = []string{vStr}
+		ck := strings.ToLower(strings.TrimPrefix(k, "ldap"))
+		claimKeys[ck] = struct{}{}
+		if vStr, ok := v.(string); ok {
+			args[ck] = []string{vStr}
 		}
 	}
 
@@ -240,6 +316,61 @@ func getConditionValues(r *http.Request, lc string, cred auth.Credentials) map[s
 	if _, ok := args["groups"]; !ok {
 		if len(groups) > 0 {
 			args["groups"] = groups
+		}
+	}
+	claimKeys["groups"] = struct{}{}
+
+	for key, values := range cloneHeader {
+		if strings.EqualFold(key, xhttp.AmzObjectTagging) {
+			continue
+		}
+		// Never let attacker-controlled headers override trusted condition
+		// context: the reserved identity/request keys (SourceIp, userid,
+		// authType, ...) or any claim-derived key.
+		if isReservedConditionKey(key) {
+			continue
+		}
+		if _, claim := claimKeys[strings.ToLower(key)]; claim {
+			continue
+		}
+		if existingValues, found := args[key]; found {
+			args[key] = append(existingValues, values...)
+		} else {
+			args[key] = values
+		}
+	}
+
+	cloneURLValues := make(url.Values, len(r.Form))
+	maps.Copy(cloneURLValues, r.Form)
+
+	// The object lock condition values come from the X-Amz-Object-Lock-*
+	// headers only, because those headers are the only place the object lock
+	// code reads the mode, retain-until date and legal hold from (see
+	// checkPutObjectLockAllowed). Taking them from the query string as well
+	// would let a request show the policy one mode while the object is stored
+	// with another, or with none.
+	for _, objLock := range []string{
+		xhttp.AmzObjectLockMode,
+		xhttp.AmzObjectLockLegalHold,
+		xhttp.AmzObjectLockRetainUntilDate,
+	} {
+		cloneURLValues.Del(objLock)
+	}
+
+	for key, values := range cloneURLValues {
+		// Never let attacker-controlled query parameters override trusted
+		// condition context: the reserved identity/request keys (SourceIp,
+		// userid, authType, ...) or any claim-derived key.
+		if isReservedConditionKey(key) {
+			continue
+		}
+		if _, claim := claimKeys[strings.ToLower(key)]; claim {
+			continue
+		}
+		if existingValues, found := args[key]; found {
+			args[key] = append(existingValues, values...)
+		} else {
+			args[key] = values
 		}
 	}
 

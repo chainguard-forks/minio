@@ -76,6 +76,23 @@ minio server http://host{1...n}/export{1...m}
 > **NOTE:** In above example `n` and `m` represent positive integers, _do not copy paste and expect it work make the changes according to local deployment and setup_.
 > **NOTE:** `{1...n}` shown have 3 dots! Using only 2 dots `{1..n}` will be interpreted by your shell and won't be passed to MinIO server, affecting the erasure coding order, which would impact performance and high availability. **Always use ellipses syntax `{1...n}` (3 dots!) for optimal erasure-code distribution**
 
+### Securing internode communication
+
+Every internode (server-to-server) request carries a bearer token, derived from the shared root credentials, that authenticates privileged cluster APIs. Over a plaintext (`http://`) connection this token crosses the network in cleartext, where an on-path attacker on the internode network can capture and replay it.
+
+- **Use `https://` endpoints** for distributed deployments so all internode traffic (the grid WebSocket and the storage/peer/lock REST channels) is encrypted. See [How to secure access to MinIO server with TLS](https://github.com/chainguard-forks/minio/blob/master/docs/tls/README.md).
+- By default, plaintext `http://` internode connections to peers on other hosts are still allowed, so existing clusters keep working after an upgrade, and the server logs a startup warning that names the setting below.
+- To refuse them, set:
+
+  ```sh
+  export MINIO_INTERNODE_ALLOW_PLAINTEXT=off   # also accepts: false / 0 / disabled
+  ```
+
+  With this set, MinIO never sends the internode token to a peer on another host over `http://`, and a distributed server configured that way fails at startup rather than forming the cluster. A value MinIO cannot parse has the same effect. An empty value counts as unset, so plaintext stays allowed.
+- **Peers on the same host** are always allowed, since that traffic is routed locally and never leaves the machine. With `MINIO_INTERNODE_ALLOW_PLAINTEXT=off`, MinIO checks the address each plaintext internode connection actually reaches, before anything is sent on it: the token is sent only when that address is loopback (`127.0.0.0/8`, `::1`) or one of this host's own network interface addresses. MinIO reads the interface addresses again at most every two seconds, so an address that moves to another host (a pod's address reassigned, say) stops counting as local within that time. Because the check is made on the connection, it holds whatever the name resolved to, and a name that does not resolve simply fails that connection attempt, which is retried later like any other.
+- With `MINIO_INTERNODE_ALLOW_PLAINTEXT=off`, a plaintext internode request that an HTTP proxy from the environment (`HTTP_PROXY`) would carry is refused, even when the proxy is on this host, since the proxy receives the token in cleartext and may forward it to another host. Exclude the internode peers from the proxy with `NO_PROXY`, or use `https://` endpoints. The REST channels do not send the token on after a redirect to another host over plaintext, and an `https://` channel does not follow a redirect to `http://` at all.
+- The startup check under `MINIO_INTERNODE_ALLOW_PLAINTEXT=off` skips this server's own endpoints, and other endpoints with the same host name unless that name also resolves to an address on another host. For other hosts it resolves the name: a plaintext endpoint whose name does not resolve only to addresses on this host stops the server. The startup check resolves each name once and makes every decision about that name from that one answer, so a name whose DNS answers differ from one lookup to the next is judged on the addresses that lookup returned; the check at connection time still applies to every connection.
+
 ### Expanding existing distributed setup
 
 MinIO supports expanding distributed erasure coded clusters by specifying new set of clusters on the command-line as shown below:

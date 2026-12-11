@@ -674,18 +674,27 @@ func setAuthMiddleware(h http.Handler) http.Handler {
 	})
 }
 
+// retentionConditionValues returns the policy condition values for a
+// PutObjectRetention request. The object lock values come from the parsed
+// retention configuration and replace any request-derived entry under any
+// casing of the same key.
+func retentionConditionValues(r *http.Request, cred auth.Credentials, retDays int, retDate time.Time, retMode objectlock.RetMode) map[string][]string {
+	conditions := getConditionValues(r, "", cred)
+	setServerConditionValue(conditions, "object-lock-mode", []string{string(retMode)})
+	setServerConditionValue(conditions, "object-lock-retain-until-date", []string{retDate.UTC().Format(time.RFC3339)})
+	if retDays > 0 {
+		setServerConditionValue(conditions, "object-lock-remaining-retention-days", []string{strconv.Itoa(retDays)})
+	}
+	return conditions
+}
+
 func isPutRetentionAllowed(bucketName, objectName string, retDays int, retDate time.Time, retMode objectlock.RetMode, byPassSet bool, r *http.Request, cred auth.Credentials, owner bool) (s3Err APIErrorCode) {
 	var retSet bool
 	if cred.AccessKey == "" {
 		return ErrAccessDenied
 	}
 
-	conditions := getConditionValues(r, "", cred)
-	conditions["object-lock-mode"] = []string{string(retMode)}
-	conditions["object-lock-retain-until-date"] = []string{retDate.UTC().Format(time.RFC3339)}
-	if retDays > 0 {
-		conditions["object-lock-remaining-retention-days"] = []string{strconv.Itoa(retDays)}
-	}
+	conditions := retentionConditionValues(r, cred, retDays, retDate, retMode)
 	if retMode == objectlock.RetGovernance && byPassSet {
 		byPassSet = globalIAMSys.IsAllowed(policy.Args{
 			AccountName:     cred.AccessKey,

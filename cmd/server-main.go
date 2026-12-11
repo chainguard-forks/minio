@@ -44,6 +44,7 @@ import (
 	"github.com/chainguard-forks/minio/internal/handlers"
 	"github.com/chainguard-forks/minio/internal/hash/sha256"
 	xhttp "github.com/chainguard-forks/minio/internal/http"
+	"github.com/chainguard-forks/minio/internal/internode"
 	xioutil "github.com/chainguard-forks/minio/internal/ioutil"
 	"github.com/chainguard-forks/minio/internal/logger"
 	"github.com/coreos/go-systemd/v22/daemon"
@@ -742,6 +743,143 @@ func initializeLogRotate(ctx *cli.Context) (io.WriteCloser, error) {
 	return output, nil
 }
 
+// checkInternodePlaintext checks the internode endpoints of a distributed
+// setup against the internode plaintext policy (see internal/internode).
+//
+// Under the strict policy (MINIO_INTERNODE_ALLOW_PLAINTEXT=off, or a value that
+// cannot be parsed) a peer on another host reached over http:// would be
+// refused at runtime, so it returns an error and the server fails fast instead
+// of starting a cluster that cannot form. By default plaintext stays allowed,
+// so existing http:// clusters keep working, and it returns a warning naming
+// how many hosts would receive the token unencrypted (empty if none).
+//
+// Endpoints of this server (IsLocal) are skipped without resolving the name
+// again: IsLocal was already worked out when the endpoints were set up, and a
+// fresh lookup that fails (a pod name not yet in DNS, say) would otherwise
+// count this host as another one and stop the server. Other endpoints with
+// the same host name (another server process on this host, on another port)
+// are skipped too, unless the name resolves to an address that is not on
+// this host. IsLocal counts a host as local when any one of its addresses is,
+// while the strict policy needs every address to be, so such a name is
+// checked like any other host. Each host name is resolved at most once per
+// call and every decision about it (whether a shared name leaves this host,
+// whether the endpoint is refused or counted in the warning) is made from
+// that one answer: DNS that returns a different subset of its records on
+// each lookup could otherwise show an off-host address to one decision and
+// hide it from the next. The transports still check every connection at dial
+// time (see internal/internode).
+func checkInternodePlaintext(endpoints EndpointServerPools) (warning string, err error) {
+	allow, parseErr := internode.AllowPlaintextSetting()
+	resolve := newInternodeResolver()
+	onHost := func(host string) bool {
+		ips, err := resolve(host)
+		return internode.LocalHostIPs(host, ips, err)
+	}
+	localHosts := map[string]bool{}
+	for _, pool := range endpoints {
+		for _, endpoint := range pool.Endpoints {
+			if endpoint.Type() == URLEndpointType && endpoint.IsLocal {
+				localHosts[strings.ToLower(endpoint.Hostname())] = true
+			}
+		}
+	}
+	sharedNameOffHost := map[string]bool{}
+	offHosts := map[string]struct{}{}
+	for _, pool := range endpoints {
+		for _, endpoint := range pool.Endpoints {
+			if endpoint.Type() != URLEndpointType {
+				continue
+			}
+			if endpoint.IsLocal {
+				continue
+			}
+			if host := strings.ToLower(endpoint.Hostname()); localHosts[host] {
+				leaves, ok := sharedNameOffHost[host]
+				if !ok {
+					leaves = sharedNameLeavesHost(resolve(host))
+					sharedNameOffHost[host] = leaves
+				}
+				if !leaves {
+					continue
+				}
+			}
+			if internode.RefusePlaintextTokenURLWith(endpoint.String(), onHost) {
+				reason := fmt.Sprintf("which %s=off forbids", internode.EnvInternodeAllowPlaintext)
+				if parseErr != nil {
+					reason = fmt.Sprintf("which the strict policy forbids (%s=%q is not a recognized value, so the strict policy applies)",
+						internode.EnvInternodeAllowPlaintext, env.Get(internode.EnvInternodeAllowPlaintext, ""))
+				}
+				return "", fmt.Errorf("internode endpoint %q would transmit the cluster auth token over a plaintext (non-TLS) connection, %s; use https:// endpoints, or %s",
+					endpoint.String(), reason, internode.AllowPlaintextHint())
+			}
+			if allow && internode.PlaintextOffHostWith(endpoint.String(), onHost) {
+				offHosts[endpoint.Host] = struct{}{}
+			}
+		}
+	}
+	if len(offHosts) == 0 {
+		return "", nil
+	}
+	return fmt.Sprintf("%d internode peer(s) on other hosts use plaintext http://, so the cluster auth token crosses the network unencrypted. Use https:// endpoints, or set %s=off to refuse plaintext internode connections",
+		len(offHosts), internode.EnvInternodeAllowPlaintext), nil
+}
+
+// internodeLookupIP resolves a host name for checkInternodePlaintext. It is a
+// package variable so tests can stub name resolution.
+var internodeLookupIP = net.LookupIP
+
+// newInternodeResolver returns a function that resolves a host name with
+// internodeLookupIP once and returns that same answer, error included, on
+// every later call for the name, so one checkInternodePlaintext call decides
+// everything about a name from a single lookup.
+func newInternodeResolver() func(host string) ([]net.IP, error) {
+	type answer struct {
+		ips []net.IP
+		err error
+	}
+	answers := map[string]answer{}
+	return func(host string) ([]net.IP, error) {
+		key := strings.ToLower(host)
+		a, ok := answers[key]
+		if !ok {
+			a.ips, a.err = internodeLookupIP(host)
+			answers[key] = a
+		}
+		return a.ips, a.err
+	}
+}
+
+// sharedNameLeavesHost reports whether a name that this server's own
+// endpoints also use, which resolved to ips (or failed with err), has an
+// address that is not on this host. A name that does not resolve (yet) is
+// taken to be this host, as IsLocal says; the dial-time check still applies
+// to it.
+func sharedNameLeavesHost(ips []net.IP, err error) bool {
+	if err != nil {
+		return false
+	}
+	for _, ip := range ips {
+		if !internode.IsLocalIP(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+// appendInternodePlaintextWarning runs checkInternodePlaintext for the startup
+// of a distributed server and appends its warning, if any, to the startup
+// warnings that serverMain prints.
+func appendInternodePlaintextWarning(warnings []string, endpoints EndpointServerPools) ([]string, error) {
+	warning, err := checkInternodePlaintext(endpoints)
+	if err != nil {
+		return warnings, err
+	}
+	if warning != "" {
+		warnings = append(warnings, color.YellowBold("%s", warning))
+	}
+	return warnings, nil
+}
+
 // serverMain handler called for 'minio server' command.
 func serverMain(ctx *cli.Context) {
 	r := rand.New(rand.NewSource(time.Now().UnixNano()))
@@ -843,6 +981,13 @@ func serverMain(ctx *cli.Context) {
 		}
 		if !globalEndpoints.HTTPS() && globalIsTLS {
 			logger.Fatal(config.ErrCertsAndHTTPEndpoints(nil), "Unable to start the server")
+		}
+		// Check every internode peer that is not on this host and would receive
+		// the cluster auth token over a plaintext (non-TLS) connection (see
+		// internal/internode and checkInternodePlaintext).
+		var err error
+		if warnings, err = appendInternodePlaintextWarning(warnings, globalEndpoints); err != nil {
+			logger.Fatal(err, "Unable to start the server")
 		}
 	}
 

@@ -20,6 +20,7 @@ package s3select
 import (
 	"bytes"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -503,6 +504,23 @@ func TestJSONQueries(t *testing.T) {
 			query:      `select * from s3object[*].person[*] limit 1`,
 			wantResult: `{"Id":1,"Name":"Anshu","Address":"Templestowe","Car":"Jeep"}`,
 			withJSON:   `{ "person": [ { "Id": 1, "Name": "Anshu", "Address": "Templestowe", "Car": "Jeep" }, { "Id": 2, "Name": "Ben Mostafa", "Address": "Las Vegas", "Car": "Mustang" }, { "Id": 3, "Name": "Rohan Wood", "Address": "Wooddon", "Car": "VW" } ] }`,
+		},
+		{
+			name:       "from-array-where-limit",
+			query:      `select * from s3object[*].person[*] as p where p.Id > 1 limit 1`,
+			wantResult: `{"Id":2,"Name":"Ben Mostafa","Address":"Las Vegas","Car":"Mustang"}`,
+			withJSON:   `{ "person": [ { "Id": 1, "Name": "Anshu", "Address": "Templestowe", "Car": "Jeep" }, { "Id": 2, "Name": "Ben Mostafa", "Address": "Las Vegas", "Car": "Mustang" }, { "Id": 3, "Name": "Rohan Wood", "Address": "Wooddon", "Car": "VW" } ] }`,
+		},
+		{
+			// The FROM array is expanded lazily, so evaluation stops at the
+			// LIMIT: the scalar after the second element, which cannot be
+			// turned into a record, is never reached. Code that builds (or
+			// validates) every element's record before yielding the first
+			// fails the whole query on that scalar instead.
+			name:       "from-array-limit-stops-before-bad-element",
+			query:      `select * from s3object[*].person[*] as p where p.Id > 1 limit 1`,
+			wantResult: `{"Id":2,"Name":"Ben Mostafa"}`,
+			withJSON:   `{ "person": [ { "Id": 1, "Name": "Anshu" }, { "Id": 2, "Name": "Ben Mostafa" }, 3 ] }`,
 		},
 		{
 			name:       "lower-case-is",
@@ -2008,6 +2026,89 @@ func TestParquetInputSchemaCSV(t *testing.T) {
 			gotS := strings.TrimSpace(string(got))
 			if !reflect.DeepEqual(gotS, testCase.wantResult) {
 				t.Errorf("received response does not match with expected reply. Query: %s\ngot: %s\nwant:%s", testCase.requestXML, gotS, testCase.wantResult)
+			}
+		})
+	}
+}
+
+// TestEvaluateReturnsError checks that Evaluate returns the error it reports
+// to the client as an error event, so that a caller with no client to report
+// to (a background restore) can log it, and returns nil when the query
+// completes.
+func TestEvaluateReturnsError(t *testing.T) {
+	const request = `<?xml version="1.0" encoding="UTF-8"?>
+<SelectObjectContentRequest>
+    <Expression>%s</Expression>
+    <ExpressionType>SQL</ExpressionType>
+    <InputSerialization>
+        <CompressionType>NONE</CompressionType>
+        %s
+    </InputSerialization>
+    <OutputSerialization>
+        <CSV>
+        </CSV>
+    </OutputSerialization>
+    <RequestProgress>
+        <Enabled>FALSE</Enabled>
+    </RequestProgress>
+</SelectObjectContentRequest>`
+
+	const (
+		csvInput  = "<CSV><FileHeaderInfo>NONE</FileHeaderInfo></CSV>"
+		jsonInput = "<JSON><Type>LINES</Type></JSON>"
+	)
+	tests := []struct {
+		name     string
+		query    string
+		inputXML string
+		input    string
+		wantCode string // "" for no error
+	}{
+		{name: "success", query: "SELECT * FROM S3Object", inputXML: csvInput, input: "1\n2\n"},
+		{name: "success with limit", query: "SELECT * FROM S3Object LIMIT 1", inputXML: csvInput, input: "1\n2\n"},
+		{name: "evaluation error", query: "SELECT CAST(_1 AS INT) FROM S3Object", inputXML: csvInput, input: "1\nnot a number\n", wantCode: "InternalError"},
+		{
+			// JSON input, since the CSV reader rejects a line this long
+			// before any output record is built.
+			name:     "record over max size",
+			query:    "SELECT * FROM S3Object",
+			inputXML: jsonInput,
+			input:    `{"a":"` + strings.Repeat("x", maxRecordSize+1) + `"}` + "\n",
+			wantCode: "OverMaxRecordSize",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s3Select, err := NewS3Select(strings.NewReader(fmt.Sprintf(request, tt.query, tt.inputXML)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = s3Select.Open(newStringRSC(tt.input)); err != nil {
+				t.Fatal(err)
+			}
+			defer s3Select.Close()
+
+			w := &testResponseWriter{}
+			err = s3Select.Evaluate(w)
+			if tt.wantCode == "" {
+				if err != nil {
+					t.Fatalf("Evaluate returned %v, want nil", err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("Evaluate returned nil, want a %s error", tt.wantCode)
+			}
+			// The same error must also have reached the client.
+			if !bytes.Contains(w.response, []byte(tt.wantCode)) {
+				t.Fatalf("response has no %s error event (err %v, response %q)", tt.wantCode, err, w.response[max(0, len(w.response)-300):])
+			}
+			var serr SelectError
+			if errors.As(err, &serr) && serr.ErrorCode() != tt.wantCode {
+				t.Fatalf("Evaluate returned %s, want %s", serr.ErrorCode(), tt.wantCode)
+			}
+			if tt.wantCode == "OverMaxRecordSize" && !errors.As(err, &serr) {
+				t.Fatalf("Evaluate returned %T, want a SelectError", err)
 			}
 		})
 	}
