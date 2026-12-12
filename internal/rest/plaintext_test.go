@@ -47,14 +47,16 @@ const (
 // sink is a local listener standing in for every off-host address. It records
 // all bytes received, so a test can tell whether the token reached the wire.
 type sink struct {
+	t    *testing.T
 	ln   net.Listener
 	mu   sync.Mutex
-	cond *sync.Cond // signaled, under mu, when a connection is accepted or finishes
+	cond *sync.Cond // signaled, under mu, when a connection is accepted or finishes, or Accept fails
 	got  bytes.Buffer
 
-	dialed   int // connections the test dialer made to the sink
-	accepted int // connections the sink accepted
-	open     int // accepted connections still being read
+	dialed    int   // connections the test dialer made to the sink
+	accepted  int   // connections the sink accepted
+	open      int   // accepted connections still being read
+	acceptErr error // why the sink stopped accepting, once it has
 }
 
 func newSink(t *testing.T) *sink {
@@ -63,12 +65,16 @@ func newSink(t *testing.T) *sink {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := &sink{ln: ln}
+	s := &sink{t: t, ln: ln}
 	s.cond = sync.NewCond(&s.mu)
 	go func() {
 		for {
 			c, err := ln.Accept()
 			if err != nil {
+				s.mu.Lock()
+				s.acceptErr = err
+				s.cond.Broadcast()
+				s.mu.Unlock()
 				return
 			}
 			s.mu.Lock()
@@ -114,12 +120,20 @@ func (s *sink) connected() {
 
 // received returns everything the sink has been sent, once it has accepted
 // every connection the test dialer made to it and every connection it
-// accepted has finished.
+// accepted has finished. A connection made to the sink by any other dialer,
+// such as a transport's own dialer reaching a sink that stands in for a proxy
+// on 127.0.0.1, counts only once the sink has accepted it. If the sink stops
+// accepting before it has every connection the test dialer made to it, the
+// test fails, since bytes sent on the others would go unseen.
 func (s *sink) received() string {
+	s.t.Helper()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for s.accepted < s.dialed || s.open > 0 {
+	for (s.accepted < s.dialed && s.acceptErr == nil) || s.open > 0 {
 		s.cond.Wait()
+	}
+	if s.accepted < s.dialed {
+		s.t.Fatalf("the sink stopped accepting with %d of %d connections accepted: %v", s.accepted, s.dialed, s.acceptErr)
 	}
 	return s.got.String()
 }
