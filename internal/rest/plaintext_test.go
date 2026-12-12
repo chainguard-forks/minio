@@ -21,6 +21,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -127,15 +128,47 @@ func (s *sink) connected() {
 // test fails, since bytes sent on the others would go unseen.
 func (s *sink) received() string {
 	s.t.Helper()
+	got, err := s.wait()
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	return got
+}
+
+// wait is received without the test: it returns an error where received
+// fails the test.
+func (s *sink) wait() (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for (s.accepted < s.dialed && s.acceptErr == nil) || s.open > 0 {
 		s.cond.Wait()
 	}
 	if s.accepted < s.dialed {
-		s.t.Fatalf("the sink stopped accepting with %d of %d connections accepted: %v", s.accepted, s.dialed, s.acceptErr)
+		return "", fmt.Errorf("the sink stopped accepting with %d of %d connections accepted: %w", s.accepted, s.dialed, s.acceptErr)
 	}
-	return s.got.String()
+	return s.got.String(), nil
+}
+
+// TestSinkStopsWaitingWhenAcceptFails asserts that the sink reports a
+// connection the test dialer made to it but that it never accepted, rather
+// than waiting for it forever or returning without its bytes.
+func TestSinkStopsWaitingWhenAcceptFails(t *testing.T) {
+	s := newSink(t)
+	s.connected() // a connection the sink will never accept
+	s.ln.Close()  // Accept fails from now on
+	done := make(chan error, 1)
+	go func() {
+		_, err := s.wait()
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "0 of 1 connections accepted") {
+			t.Fatalf("wait() error = %v, want the sink to report the connection it never accepted", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("wait() still waits for a connection the sink can no longer accept")
+	}
 }
 
 // remoteConn reports remote as its remote address.
