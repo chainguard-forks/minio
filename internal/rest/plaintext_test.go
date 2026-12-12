@@ -49,7 +49,7 @@ const (
 type sink struct {
 	ln   net.Listener
 	mu   sync.Mutex
-	cond *sync.Cond // signalled, under mu, when a connection is accepted or finishes
+	cond *sync.Cond // signaled, under mu, when a connection is accepted or finishes
 	got  bytes.Buffer
 
 	dialed   int // connections the test dialer made to the sink
